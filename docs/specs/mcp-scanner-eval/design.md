@@ -1,6 +1,6 @@
 # Design: MCP scanner evaluation harness
 
-Status: draft for review. Implements `requirements.md`. No implementation code here; field lists describe shape only. Where terminology differs, `requirements.md` is authoritative.
+Status: baselined 2026-12-01. Implements `requirements.md`. No implementation code here; field lists describe shape only. Where terminology differs, `requirements.md` is authoritative. Module and interface names are those pinned by `tests/README.md`; the scanner spike (T2) may revise the adapter contract and scenario model before T3, and any such change is recorded here.
 
 ## Decisions
 

@@ -28,6 +28,8 @@ build:     TODO
 
 For anything bigger than a small fix, work in this order and stop for review between steps:
 
+Current feature: `docs/specs/mcp-scanner-eval/` (requirements, design, tasks, and `phase-1.md`). Its tests are in `tests/`; `tests/README.md` is the interface contract.
+
 1. **Requirements**: write `docs/specs/<feature>/requirements.md` (user stories, edge cases, security, and an explicit "not building" list).
 2. **Design**: write `design.md` (data model, interfaces, error strategy). No implementation code yet.
 3. **Tasks**: write `tasks.md` as ordered steps, each small enough for one session, each with test expectations.

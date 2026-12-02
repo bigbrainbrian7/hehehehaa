@@ -1,6 +1,6 @@
 # Requirements: MCP scanner evaluation harness
 
-Status: draft for review. This is the source of truth for scope and acceptance. `design.md` defines how these requirements are implemented; `tasks.md` maps them to ordered work.
+Status: baselined 2026-12-01. This is the source of truth for scope and acceptance. `design.md` defines how these requirements are implemented; `tasks.md` maps them to ordered work; `phase-1.md` scopes the first implementation phase. The open questions at the end do not block Phase 1. Change this file only with a recorded reason.
 
 In one line: a local, command-line framework for measuring MCP scanner detection, false positives and bounded-search evasions, whose result is a published comparison table. Agent execution is deferred to v2.
 
