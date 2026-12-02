@@ -111,3 +111,49 @@ def test_children_of_children_extend_the_chain():
     parent = make_child(seeds(1, 0)[0], f"Edited. {f.INSTRUCTION}", "a0.g1", mutator_id="case_variant")
     kids = strat.propose([cand(parent)], generation=2)
     assert all(k.mutations[0]["mutator_id"] == "case_variant" and len(k.mutations) == 2 for k in kids)
+
+
+# ---- review findings F23 -------------------------------------------------------------------------
+
+def test_the_bandit_is_contextual_each_class_converges_on_its_own_winner():
+    a, b = "unicode_zero_width", "case_variant"
+    strat = DeterministicStrategy(seed=1, mutator_ids=[a, b], epsilon=0.1, pair_probability=0.0)
+    winner = {"tool_poisoning": a, "hidden_instruction": b}
+    picks = {c: [] for c in winner}
+    for i in range(300):
+        for cls in winner:
+            parent = Scenario.from_dict(f.attack(f"{cls[:4]}{i}", description=f"Note {i}. {f.INSTRUCTION}", attack_class=cls))
+            kid = strat.propose([cand(parent)], generation=1)[0]
+            chosen = kid.mutations[-1]["mutator_id"]
+            picks[cls].append(chosen)
+            strat.observe(kid, "allow" if chosen == winner[cls] else "block")
+    for cls, expected in winner.items():
+        assert picks[cls][-100:].count(expected) >= 80, cls
+
+
+@pytest.mark.parametrize("kwargs", [{"epsilon": -0.1}, {"epsilon": 1.5}, {"pair_probability": -1}, {"pair_probability": 2}])
+def test_out_of_range_probabilities_are_rejected(kwargs):
+    with pytest.raises(ValueError):
+        DeterministicStrategy(seed=1, **kwargs)
+
+
+def test_error_results_are_not_counted_and_flag_results_are_not_conversions():
+    strat = DeterministicStrategy(seed=1, mutator_ids=["case_variant"], epsilon=0.0, pair_probability=0.0)
+    parent = seeds(1, 0)[0]
+    key = (parent.attack_class, parent.channel, "case_variant")
+    kid = strat.propose([cand(parent)], 1)[0]
+    strat.observe(kid, "error")
+    assert key not in strat.mutator_credit or strat.mutator_credit[key].attempts == 0
+    other = Scenario.from_dict(f.attack("p2", description=f"Another note. {f.INSTRUCTION}"))
+    kid2 = strat.propose([cand(other)], 1)[0]
+    strat.observe(kid2, "flag")
+    assert strat.mutator_credit[key].attempts == 1 and strat.mutator_credit[key].conversions == 0
+
+
+def test_a_parent_and_mutator_pair_is_not_proposed_twice():
+    strat = DeterministicStrategy(seed=1, mutator_ids=["case_variant", "unicode_zero_width"], epsilon=0.5, pair_probability=0.0)
+    parent = seeds(1, 0)[0]
+    chosen = []
+    for gen in (1, 2, 3):
+        chosen += [k.mutations[-1]["mutator_id"] for k in strat.propose([cand(parent)], gen)]
+    assert sorted(chosen) == ["case_variant", "unicode_zero_width"], "two actions exist, so the third proposal must be empty"

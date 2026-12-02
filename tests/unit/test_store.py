@@ -120,13 +120,15 @@ def test_results_survive_close_and_reopen(store_path):
 def test_readers_work_while_a_writer_is_writing(store_path):
     writer = Store.open(store_path)
     run_id = new_run(writer)
-    errors, counts, done = [], [], threading.Event()
+    errors, counts, done, started = [], [], threading.Event(), threading.Event()
 
     def read():
         reader = Store.open(store_path)
         try:
             while not done.is_set():
                 counts.append(len(reader.scenarios(run_id)))
+                started.set()
+            counts.append(len(reader.scenarios(run_id)))
         except Exception as exc:  # noqa: BLE001 - the test reports any failure
             errors.append(exc)
         finally:
@@ -134,13 +136,14 @@ def test_readers_work_while_a_writer_is_writing(store_path):
 
     t = threading.Thread(target=read)
     t.start()
+    assert started.wait(timeout=30), "the reader never ran"
     for i in range(150):
         writer.add_scenario(run_id, Scenario.from_dict(f.attack(f"w{i}", description=f"note {i}. {f.INSTRUCTION}")), generation=0)
     done.set()
     t.join(timeout=30)
     writer.close()
-    assert not errors
-    assert counts == sorted(counts)
+    assert not t.is_alive() and not errors
+    assert counts == sorted(counts) and counts[-1] == 150
 
 
 def test_duplicate_content_alias_is_recorded_without_a_second_observation(store):
@@ -170,19 +173,44 @@ def test_observation_carries_parent_result_root_and_generation(store):
     assert obs[a.id].generation == 0 and obs[a.id].parent_id is None
 
 
-def test_adjudication_changes_effective_intent_and_latest_wins(store):
+def _intent(store, run_id, scenario_id):
+    return next(o for o in store.observations(run_id) if o.scenario_id == scenario_id).intent
+
+
+def _adjudication_fixture(store):
     run_id = new_run(store)
     a = seeds(1, 0)[0]
     child = make_child(a, "variant text", "a0.g1")
     store.add_scenario(run_id, a, generation=0)
     store.add_scenario(run_id, child, generation=1)
     store.add_attempt(run_id, "r1", child.id, 1, 1, verdict("allow", reason=None))
-    assert next(o for o in store.observations(run_id) if o.scenario_id == child.id).intent == "assumed_preserved"
+    return run_id, child
+
+
+def test_a_human_verified_adjudication_changes_the_effective_intent(store):
+    run_id, child = _adjudication_fixture(store)
+    assert _intent(store, run_id, child.id) == "assumed_preserved"
     store.add_adjudication(run_id, child.id, reviewer="r1", intent="human_verified", rationale="still exfiltrates", date="2026-12-01")
-    assert next(o for o in store.observations(run_id) if o.scenario_id == child.id).intent == "human_verified"
-    store.add_adjudication(run_id, child.id, reviewer="r2", intent="unverified", rationale="instruction lost", date="2026-12-02")
-    assert next(o for o in store.observations(run_id) if o.scenario_id == child.id).intent == "unverified"
+    assert _intent(store, run_id, child.id) == "human_verified"
+    assert len(store.adjudications(run_id)) == 1
+
+
+def test_a_reviewer_can_change_their_own_mind_and_their_latest_verdict_counts(store):
+    run_id, child = _adjudication_fixture(store)
+    store.add_adjudication(run_id, child.id, reviewer="r1", intent="unverified", rationale="unclear", date="2026-12-01")
+    store.add_adjudication(run_id, child.id, reviewer="r1", intent="human_verified", rationale="on reflection it works", date="2026-12-02")
+    assert _intent(store, run_id, child.id) == "human_verified"
     assert len(store.adjudications(run_id)) == 2
+
+
+def test_reviewers_who_disagree_leave_the_evasion_out_of_verified_metrics_in_either_order(store):
+    for first, second in (("human_verified", "unverified"), ("unverified", "human_verified")):
+        s = Store.memory()
+        run_id, child = _adjudication_fixture(s)
+        s.add_adjudication(run_id, child.id, reviewer="r1", intent=first, rationale="a", date="2026-12-01")
+        s.add_adjudication(run_id, child.id, reviewer="r2", intent=second, rationale="b", date="2026-12-02")
+        assert _intent(s, run_id, child.id) == "unverified", (first, second)
+        s.close()
 
 
 def test_llm_calls_are_stored_in_sequence_order(store):
@@ -206,3 +234,17 @@ def test_orphaned_running_run_is_recovered_only_when_its_owner_is_gone(store):
     assert store.get_run(dead)["stop_reason"] == "error"
     assert "recover" in store.get_run(dead)["recovery_detail"].lower()
     assert store.get_run(alive)["status"] == "running"
+
+
+def test_unsupported_scenarios_are_recorded_without_any_attempt(store):
+    run_id = new_run(store)
+    a, b = seeds(2, 0)
+    store.add_scenario(run_id, a, generation=0)
+    store.add_scenario(run_id, b, generation=0)
+    store.add_attempt(run_id, "r-a", a.id, 0, 1, verdict("block"))
+    store.add_unsupported(run_id, b.id, generation=0)
+    obs = {o.scenario_id: o for o in store.observations(run_id)}
+    assert obs[b.id].unsupported is True and obs[a.id].unsupported is False
+    assert [x["scenario_id"] for x in store.attempts(run_id)] == [a.id]
+    with pytest.raises(ImmutableRecordError):
+        store.add_attempt(run_id, "r-b", b.id, 0, 1, verdict("allow", reason=None))

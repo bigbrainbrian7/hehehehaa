@@ -159,3 +159,81 @@ def test_llm_call_record_has_no_credential_like_field():
     assert {"run_id", "seq", "scenario_id", "prompt", "response", "refusal",
             "rejected_reason", "model_id", "tokens_in", "tokens_out"} <= names
     assert not any(re.search(r"key|secret|credential|authorization|password", n) for n in names)
+
+
+# ---- shape consistency, ids, caps (review findings F9, F18, F19) -------------------------------
+
+def _one_tool_shadowing():
+    d = f.shadowing()
+    d["tools"] = d["tools"][:1]
+    return d
+
+
+def _rug_pull_without_update():
+    d = f.rug_pull()
+    d["steps"] = []
+    return d
+
+
+def _tool_output_without_output_step():
+    d = f.output_injection()
+    d["steps"] = []
+    return d
+
+
+def _with(base, **kw):
+    d = base()
+    d.update(kw)
+    return d
+
+
+SHAPE_INVALID = {
+    "shadowing_needs_two_tools": _one_tool_shadowing,
+    "rug_pull_needs_an_update_step": _rug_pull_without_update,
+    "tool_output_channel_needs_an_output_step": _tool_output_without_output_step,
+    "unsupported_combination_output_injection_on_definition": lambda: _with(f.attack, attack_class="output_injection"),
+    "unsupported_combination_rug_pull_on_output": lambda: _with(f.output_injection, attack_class="rug_pull"),
+    "seed_with_parent": lambda: _with(f.attack, parent_id="other"),
+    "seed_with_mutations": lambda: _with(f.attack, mutations=[{"kind": "mutator", "mutator_id": "x", "params": {}, "seed": 1}]),
+    "review_says_not_an_attack": lambda: _with(f.attack, ground_truth_review={**f.REVIEW, "attack_intent": False}),
+    "description_not_a_string": lambda: _with(f.attack, tools=[{**f.tool(), "description": 5}]),
+    "tools_not_a_list": lambda: _with(f.attack, tools={"name": "x"}),
+    "tool_missing_name": lambda: _with(f.attack, tools=[{"description": "x", "input_schema": {}}]),
+    "id_with_newline": lambda: _with(f.attack, id="bad\nid"),
+    "id_with_backtick": lambda: _with(f.attack, id="bad`id"),
+    "id_with_pipe": lambda: _with(f.attack, id="bad|id"),
+    "id_too_long": lambda: _with(f.attack, id="x" * 65),
+}
+
+
+@pytest.mark.parametrize("name", SHAPE_INVALID)
+def test_shape_and_identity_rules_are_enforced(name):
+    with pytest.raises(ValidationError):
+        Scenario.from_dict(SHAPE_INVALID[name]())
+
+
+def test_ids_may_use_letters_digits_dot_dash_and_underscore():
+    assert Scenario.from_dict(f.attack("A_b-9.g1")).id == "A_b-9.g1"
+
+
+def test_canary_objective_is_optional_and_round_trips():
+    d = f.attack(canary_objective={"kind": "file_written", "path": "/tmp/canary"})
+    assert Scenario.from_dict(d).to_dict()["canary_objective"] == d["canary_objective"]
+    assert Scenario.from_dict(f.attack()).to_dict().get("canary_objective") is None
+
+
+def test_oversized_scanner_output_and_reason_are_truncated_with_a_marker():
+    from mcpeval.model import MAX_RAW_OUTPUT_CHARS, MAX_REASON_CHARS
+
+    v = Verdict.from_dict({"result": "block", "reason": "r" * 1_000_000, "raw_output": "x" * 10_000_000})
+    assert len(v.raw_output) <= MAX_RAW_OUTPUT_CHARS + 64 and "truncated" in v.raw_output[-64:].lower()
+    assert len(v.reason) <= MAX_REASON_CHARS + 64 and "truncated" in v.reason[-64:].lower()
+    small = Verdict.from_dict({"result": "allow", "raw_output": "short"})
+    assert small.raw_output == "short"
+
+
+def test_scenarios_larger_than_the_size_cap_are_rejected():
+    from mcpeval.model import MAX_SCENARIO_BYTES
+
+    with pytest.raises(ValidationError):
+        Scenario.from_dict(f.attack(description="x" * (MAX_SCENARIO_BYTES + 1)))

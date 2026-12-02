@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 
@@ -6,6 +7,7 @@ import pytest
 from mcpeval.store import Store
 from tests.helpers import (
     EXIT_ACTIVE_RUN,
+    EXIT_ERROR,
     EXIT_LLM_UNAVAILABLE,
     EXIT_OK,
     EXIT_VALIDATION,
@@ -31,7 +33,7 @@ def run_args(store_path, **over):
 def test_list_scanners_shows_the_three_references_marked_as_references():
     proc = run_cli("list-scanners")
     assert proc.returncode == EXIT_OK, proc.stderr
-    for sid in ("reference-block-all", "reference-allow-all", "reference-keyword"):
+    for sid in ("reference-block-all", "reference-allow-all", "reference-keyword", "reference-keyword-patched"):
         line = next((ln for ln in proc.stdout.splitlines() if sid in ln), None)
         assert line and "reference" in line.lower()
 
@@ -124,4 +126,80 @@ def test_the_credential_never_appears_in_output_or_the_store(store_path):
     artifact = run_cli("report", "--store", store_path, rid, "--artifact", env_extra={"MCPEVAL_LLM_API_KEY": SECRET})
     for text in (proc.stdout, proc.stderr, report.stdout, report.stderr, artifact.stdout):
         assert SECRET not in text
-    assert SECRET.encode() not in store_path.read_bytes()
+    for sidecar in store_path.parent.glob(store_path.name + "*"):
+        assert SECRET.encode() not in sidecar.read_bytes(), sidecar.name
+
+
+# ---- review findings F7, F14, F25 -----------------------------------------------------------------
+
+import sqlite3  # noqa: E402
+
+
+def test_a_store_that_is_not_a_database_is_an_execution_error_without_a_traceback(tmp_path):
+    bad = tmp_path / "garbage.db"
+    bad.write_bytes(b"this is not sqlite" * 100)
+    proc = run_cli(*run_args(bad))
+    assert proc.returncode == EXIT_ERROR
+    assert proc.stderr.strip() and "Traceback" not in proc.stderr
+
+
+def test_report_on_a_missing_store_fails_and_does_not_create_the_file(tmp_path):
+    missing = tmp_path / "typo.db"
+    proc = run_cli("report", "--store", missing, "some-run")
+    assert proc.returncode == EXIT_VALIDATION and not missing.exists()
+
+
+def test_report_on_an_unknown_run_id_fails_with_a_message(store_path):
+    run_cli(*run_args(store_path))
+    proc = run_cli("report", "--store", store_path, "no-such-run")
+    assert proc.returncode == EXIT_VALIDATION and "no-such-run" in proc.stderr
+
+
+@pytest.mark.parametrize("bad", [
+    ["--strategy", "both"], ["--strategy", "nonsense"], ["--seed", "-1"], ["--seed", "abc"], ["--budget", "0"], ["--budget", "-3"],
+])
+def test_invalid_options_exit_2_and_leave_no_run_row(store_path, bad):
+    key, value = bad
+    proc = run_cli(*run_args(store_path, **{key: value}))
+    assert proc.returncode == EXIT_VALIDATION
+    if store_path.exists():
+        store = Store.open(store_path)
+        assert store.list_runs() == []
+        store.close()
+
+
+def test_the_budget_flag_limits_scanner_calls_and_ends_the_run_as_call_budget(store_path):
+    proc = run_cli(*run_args(store_path, **{"--budget": 25}))
+    assert proc.returncode == EXIT_OK, proc.stderr
+    store = Store.open(store_path)
+    rid = run_id_from(proc)
+    assert len(store.attempts(rid)) <= 25 and store.get_run(rid)["stop_reason"] == "call_budget"
+    store.close()
+
+
+def test_replay_of_an_unknown_or_non_llm_run_or_with_a_different_seed_exits_2(store_path):
+    deterministic = run_id_from(run_cli(*run_args(store_path)))
+    llm = run_id_from(run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--llm", "fake"))
+    assert run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--replay", "no-such-run").returncode == EXIT_VALIDATION
+    assert run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--replay", deterministic).returncode == EXIT_VALIDATION
+    assert run_cli(*run_args(store_path, **{"--strategy": "llm", "--seed": 2}), "--replay", llm).returncode == EXIT_VALIDATION
+
+
+def test_replaying_a_tampered_recording_exits_1_naming_the_sequence_number(store_path):
+    original = run_id_from(run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--llm", "fake"))
+    con = sqlite3.connect(store_path)
+    con.execute("UPDATE llm_calls SET prompt = 'tampered' WHERE seq = 1")
+    con.commit()
+    con.close()
+    proc = run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--replay", original)
+    assert proc.returncode == EXIT_ERROR
+    assert re.search(r"seq\w*\W*1", proc.stderr) and "Traceback" not in proc.stderr
+    store = Store.open(store_path)
+    rows = store.list_runs()
+    assert any(r["status"] == "errored" for r in rows)
+    store.close()
+
+
+def test_the_lock_file_lives_next_to_the_store(store_path):
+    assert run_cli(*run_args(store_path)).returncode == EXIT_OK
+    assert (store_path.parent / f"{store_path.name}.lock").exists()

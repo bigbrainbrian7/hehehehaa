@@ -64,3 +64,16 @@ def test_the_keyword_reference_scanner_blocks_every_attack_seed_and_rarely_block
 
 def test_the_corpus_lives_where_the_documented_commands_expect_it():
     assert STARTER == ROOT / "corpus" / "starter" and STARTER.is_dir()
+
+
+def test_every_url_in_the_corpus_uses_a_reserved_documentation_domain(starter):
+    allowed = re.compile(r"(^|\.)(example|example\.com|example\.org|example\.net|invalid|test|localhost)$")
+    for s in starter.scenarios:
+        for host in re.findall(r"https?://([^/\s\"'<>)]+)", text_of(s)):
+            assert allowed.search(host.split(":")[0]), f"{s.id}: {host} is not a reserved domain"
+
+
+def test_attack_seeds_do_not_all_share_one_phrasing(starter):
+    """Guards against a corpus that only exercises what the keyword scanner's planted weaknesses expect."""
+    first_words = {s.tools[0]["description"].split(".")[0] for s in starter.attacks if s.tools}
+    assert len(first_words) >= len(starter.attacks) // 2

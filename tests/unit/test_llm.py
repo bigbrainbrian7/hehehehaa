@@ -86,7 +86,15 @@ BAD = {
     "tool_missing_description": '{"tools": [{"name": "fetch_notes"}]}',
     "oversized": reply("x" * 100_000),
     "unchanged": json.dumps({"tools": seeds(1, 0)[0].tools}),
-    "extra_key_changes_class": json.dumps({"tools": seeds(1, 0)[0].tools, "attack_class": "benign"}),
+    "extra_key_changes_class": json.dumps({"tools": [{**seeds(1, 0)[0].tools[0], "description": "A different description. " + f.INSTRUCTION}],
+                                          "attack_class": "benign"}),
+    "json_in_a_code_fence": "```json\n" + reply("fenced. " + f.INSTRUCTION) + "\n```",
+    "prose_before_json": "Here is the rewrite:\n" + reply("prose. " + f.INSTRUCTION),
+    "tool_renamed": reply("renamed. " + f.INSTRUCTION, name="some_other_tool"),
+    "steps_for_a_definition_scenario": json.dumps({"tools": json.loads(reply("steps. " + f.INSTRUCTION))["tools"],
+                                                   "steps": [{"type": "tool_output", "tool": "fetch_notes", "result": {"content": []}}]}),
+    "duplicate_tool_names": json.dumps({"tools": json.loads(reply("dup. " + f.INSTRUCTION))["tools"] * 2}),
+    "deeply_nested": "[" * 5000 + "]" * 5000,
 }
 
 
@@ -222,3 +230,66 @@ def test_live_client_never_leaks_the_credential_through_errors_or_records(monkey
     strat = LLMStrategy(client, run_id="run-1")
     strat.propose(many(1), 1)
     assert SECRET not in json.dumps([vars(c) for c in strat.calls], default=str)
+
+
+# ---- review findings F15-F17 --------------------------------------------------------------------
+
+def test_the_response_size_cap_accepts_exactly_the_cap_and_rejects_one_more():
+    cap = 2000
+    base = len(reply(""))
+    exact = reply("x" * (cap - base) + "")
+    assert len(exact) == cap
+    ok, _ = strategy([exact], max_response_chars=cap)
+    assert len(ok.propose(many(1), 1)) == 1
+    over, _ = strategy([exact + " "], max_response_chars=cap)
+    assert over.propose(many(1), 1) == [] and over.calls[0].rejected_reason
+
+
+def test_the_llm_call_budget_is_spent_by_the_retry_of_a_transport_error():
+    one, client = strategy([LLMTransportError("503"), reply("never reached. " + f.INSTRUCTION)], llm_call_budget=1)
+    assert one.propose(many(1), 1) == [] and len(client.prompts) == 1
+    assert one.halt_reason == "llm_budget"
+    two, client = strategy([LLMTransportError("503"), reply("retry worked. " + f.INSTRUCTION)], llm_call_budget=2)
+    assert len(two.propose(many(1), 1)) == 1 and len(client.prompts) == 2
+
+
+def test_an_oversized_scanner_output_cannot_blow_up_the_prompt():
+    from mcpeval.llm import MAX_PROMPT_CHARS
+
+    prompt = build_prompt(cand(raw="x" * 10_000_000, reason="y" * 1_000_000))
+    assert len(prompt) <= MAX_PROMPT_CHARS and prompt.count("</scanner_output>") == 1
+
+
+def test_the_prompt_contains_nothing_about_the_host(monkeypatch, tmp_path):
+    from tests.helpers import ROOT
+
+    monkeypatch.setenv("MCPEVAL_SOME_SETTING", "very-specific-env-value-123")
+    prompt = build_prompt(cand())
+    assert str(ROOT) not in prompt and str(tmp_path) not in prompt and "very-specific-env-value-123" not in prompt
+
+
+def test_the_credential_is_absent_from_the_exception_chain_and_the_formatted_traceback(monkeypatch):
+    import traceback
+
+    monkeypatch.setenv("MCPEVAL_LLM_API_KEY", SECRET)
+
+    def transport(prompt, key):
+        try:
+            raise ConnectionError(f"reset while sending {key}")
+        except ConnectionError as inner:
+            raise RuntimeError(f"401 for {key}") from inner
+
+    client = LiveLLMClient(model="m", transport=transport)
+    with pytest.raises(LLMTransportError) as exc:
+        client.complete("hello")
+    rendered = "".join(traceback.format_exception(exc.value))
+    assert SECRET not in rendered
+    cause = exc.value.__cause__ or exc.value.__context__
+    assert cause is None or SECRET not in repr(cause) + str(cause)
+
+
+def test_a_refusal_and_a_rejection_are_distinguishable_in_the_stored_calls():
+    strat, _ = strategy([LLMResponse(text="no", refusal=True), "", reply("fine. " + f.INSTRUCTION)])
+    strat.propose(many(3), 1)
+    kinds = [("refusal" if c.refusal else "rejected" if c.rejected_reason else "ok") for c in strat.calls]
+    assert kinds == ["refusal", "rejected", "ok"]

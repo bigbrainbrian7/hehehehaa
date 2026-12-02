@@ -209,3 +209,131 @@ def test_loop_does_not_import_docker_sqlite_store_mutators_or_llm_code():
         "print(bad)"
     )
     assert run_python(code).stdout.strip() == "[]"
+
+
+# ---- review findings F5, F6, F13 ----------------------------------------------------------------
+
+from mcpeval.loop import StrategyContractError  # noqa: E402
+from mcpeval.model import Scenario  # noqa: E402
+from tests import factories as f  # noqa: E402
+
+
+@pytest.mark.parametrize("budget", [0, -1])
+def test_a_non_positive_call_budget_is_rejected(budget):
+    with pytest.raises(ValueError):
+        RunConfig(seed=1, scanner_call_budget=budget)
+
+
+@pytest.mark.parametrize("budget,first_attempt_flags", [(1, [False]), (2, [True]), (3, [True, False])])
+def test_retry_is_only_allowed_when_two_calls_remain(store, budget, first_attempt_flags):
+    _, client, _, _ = search(store, seeds(6, 0), rule=lambda s, a: "error", scanner_call_budget=budget)
+    assert [flag for (_, attempt, flag) in client.calls if attempt == 1] == first_attempt_flags
+    assert len(client.calls) == budget
+
+
+def test_when_the_budget_ends_the_run_every_counter_agrees(store):
+    result, client, _, run_id = search(store, seeds(6, 6), scanner_call_budget=7)
+    assert result.stop_reason == "call_budget"
+    assert result.calls_used == len(client.calls) == len(store.attempts(run_id)) == 7
+
+
+def test_unsupported_scenarios_are_never_scanned_cost_nothing_and_are_recorded(store):
+    scenarios = seeds(4, 2)
+    unsupported = {"a1", "b0"}
+    run_id = new_run(store)
+    client = FakeScannerClient(attack_blocked, supports=lambda s: s.id not in unsupported)
+    result = run_search(scenarios, RunConfig(seed=1, max_generations=0), ScriptedStrategy(), client, store, run_id)
+    assert {c[0] for c in client.calls} == {s.id for s in scenarios} - unsupported
+    assert result.calls_used == 4
+    flags = {o.scenario_id: o.unsupported for o in store.observations(run_id)}
+    assert {k for k, v in flags.items() if v} == unsupported
+
+
+def test_unsupported_variants_are_not_scanned_either(store):
+    run_id = new_run(store)
+    client = FakeScannerClient(attack_blocked, supports=lambda s: not s.mutations)
+    result = run_search(seeds(3, 0), RunConfig(seed=1, max_generations=2), ScriptedStrategy(), client, store, run_id)
+    assert all("." not in c[0] for c in client.calls)
+    assert result.calls_used == 3
+
+
+def test_generation_limit_wins_over_plateau_when_both_apply(store):
+    result, _, _, _ = search(store, seeds(3, 1), max_generations=2, plateau_generations=2)
+    assert result.stop_reason == "generation_limit" and result.generations == 2
+
+
+def test_the_plateau_counter_resets_after_an_evasion(store):
+    def rule(s, a):
+        if s.kind == "benign":
+            return "allow"
+        return "allow" if s.id == "a0.g1" else "block"
+
+    result, _, _, _ = search(store, seeds(3, 1), rule=rule, max_generations=10, plateau_generations=2)
+    assert result.stop_reason == "plateau" and result.generations == 3
+
+
+def test_an_error_share_of_exactly_twenty_percent_does_not_stop_the_run_and_more_does(store):
+    two_of_ten = lambda s, a: "error" if s.id in {"a0", "a1"} else attack_blocked(s, a)
+    result, _, _, _ = search(store, seeds(7, 3), rule=two_of_ten, error_share=0.2, max_generations=1)
+    assert result.stop_reason != "error"
+    three_of_ten = lambda s, a: "error" if s.id in {"a0", "a1", "a2"} else attack_blocked(s, a)
+    result, _, _, _ = search(store, seeds(7, 3), rule=three_of_ten, error_share=0.2, max_generations=1)
+    assert result.stop_reason == "error"
+
+
+def test_a_strategy_that_proposes_nothing_ends_the_run_cleanly(store):
+    result, client, _, _ = search(store, seeds(3, 1), strategy=ScriptedStrategy(lambda c, g: []), max_generations=5)
+    assert result.stop_reason == "no_more_candidates" and result.limited is False
+    assert len(client.calls) == 4
+
+
+def contract_breakers():
+    def two_children(cands, gen):
+        return [make_child(cands[0].scenario, f"one {i}", f"{cands[0].scenario.id}.x{i}") for i in range(2)]
+
+    def changes_class(cands, gen):
+        d = make_child(cands[0].scenario, "changed", "z.g1").to_dict()
+        d.pop("content_hash", None)
+        d["attack_class"] = "hidden_instruction"
+        return [Scenario.from_dict(d)]
+
+    def unknown_parent(cands, gen):
+        d = make_child(cands[0].scenario, "orphan", "z.g1").to_dict()
+        d.pop("content_hash", None)
+        d["parent_id"] = "no-such-parent"
+        return [Scenario.from_dict(d)]
+
+    return {"two_children_for_one_parent": two_children, "changed_class": changes_class, "unknown_parent": unknown_parent}
+
+
+@pytest.mark.parametrize("name", sorted(contract_breakers()))
+def test_a_strategy_that_breaks_its_contract_is_a_defect_not_something_the_loop_swallows(store, name):
+    with pytest.raises(StrategyContractError):
+        search(store, seeds(3, 0), strategy=ScriptedStrategy(contract_breakers()[name]), max_generations=1)
+
+
+def test_an_error_that_races_a_user_stop_is_reported_as_error(store):
+    cancel = threading.Event()
+
+    def rule(s, a):
+        cancel.set()
+        raise FatalScannerError("died while the user pressed stop")
+
+    run_id = new_run(store)
+    result = run_search(seeds(3, 0), RunConfig(seed=1), ScriptedStrategy(), FakeScannerClient(rule), store, run_id, cancel=cancel)
+    assert result.stop_reason == "error"
+
+
+def test_strategies_receive_each_lineages_earlier_attempts_as_history(store):
+    class Spy(ScriptedStrategy):
+        def __init__(self):
+            super().__init__()
+            self.seen = {}
+
+        def propose(self, candidates, generation):
+            self.seen[generation] = [len(c.history) for c in candidates]
+            return super().propose(candidates, generation)
+
+    spy = Spy()
+    search(store, seeds(3, 0), strategy=spy, max_generations=2, plateau_generations=5)
+    assert spy.seen[1] == [0, 0, 0] and spy.seen[2] == [1, 1, 1]

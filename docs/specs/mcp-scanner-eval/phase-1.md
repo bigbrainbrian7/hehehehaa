@@ -69,3 +69,4 @@ Docker and the sandbox, a real scanner adapter, the stub MCP server, the full re
 - Which LLM provider and model, and a cost cap (needed at T9 only for a live call, and at T22).
 - How much human review the table can afford (T27).
 - Where the published table lives (T29).
+- Scanner call timeouts and hung-scanner handling are deferred to T15 (the Phase 1 tests have no timeout cases).

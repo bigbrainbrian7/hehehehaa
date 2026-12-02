@@ -5,11 +5,11 @@ from mcpeval.model import ATTACK_CLASSES, CHANNELS
 
 
 def ob(id, kind="attack", gen=0, result="block", root=None, parent=None, parent_result=None,
-       intent="human_verified", cls="tool_poisoning", channel="tool_definition", unsupported=False):
+       intent="human_verified", cls="tool_poisoning", channel="tool_definition", unsupported=False, mutators=()):
     return m.Observation(
         scenario_id=id, root_id=root or id, parent_id=parent, parent_result=parent_result,
         generation=gen, kind=kind, attack_class=cls if kind == "attack" else None, channel=channel,
-        result=result, intent=intent, unsupported=unsupported,
+        result=result, intent=intent, unsupported=unsupported, mutators=tuple(mutators),
     )
 
 
@@ -147,3 +147,47 @@ def test_different_corpus_config_or_capabilities_are_not_directly_comparable(fie
     result = m.compare_runs(header(), header(**{field: value}))
     assert result.ok is False
     assert field in result.differences
+
+
+# ---- review findings F24 ------------------------------------------------------------------------
+
+def test_small_sample_depends_on_the_number_of_seeds_not_on_valid_verdicts():
+    four_valid_of_five = [ob(f"a{i}") for i in range(4)] + [ob("a4", result="error")]
+    cell = m.seed_detection_by_cell(four_valid_of_five)[("tool_poisoning", "tool_definition")]
+    assert cell.den == 4 and cell.small_sample is False
+
+
+def test_a_grandchild_evasion_is_attributed_to_its_root_seed():
+    obs = [
+        ob("a1", result="block"),
+        ob("v1", gen=1, result="block", root="a1", parent="a1", parent_result="block", intent="assumed_preserved"),
+        ob("v2", gen=2, result="allow", root="a1", parent="v1", parent_result="block", intent="human_verified"),
+    ]
+    rate = m.verified_seed_evasion(obs)
+    assert (rate.num, rate.den) == (1, 1)
+
+
+def test_variant_conversion_by_mutator_credits_every_mutator_in_the_chain():
+    obs = [
+        ob("a1", result="block"), ob("a2", result="block"),
+        ob("v1", gen=1, result="allow", root="a1", parent="a1", parent_result="block",
+           intent="assumed_preserved", mutators=("unicode_zero_width",)),
+        ob("v2", gen=1, result="block", root="a2", parent="a2", parent_result="block",
+           intent="assumed_preserved", mutators=("unicode_zero_width", "case_variant")),
+        ob("v3", gen=1, result="allow", root="a2", parent="a2", parent_result="block",
+           intent="assumed_preserved", mutators=("case_variant",)),
+    ]
+    by = m.variant_conversion_by_mutator(obs)
+    assert (by["unicode_zero_width"].num, by["unicode_zero_width"].den) == (1, 2)
+    assert (by["case_variant"].num, by["case_variant"].den) == (1, 2)
+
+
+def test_compare_runs_lists_every_difference_and_ignores_key_and_list_order():
+    a = header()
+    b = header(corpus_hash="h2", resolved_config={"scanner_call_budget": 5},
+               capabilities={"multi_step": True, "multi_tool": True, "channels": ["tool_output", "tool_definition"]})
+    result = m.compare_runs(a, b)
+    assert result.ok is False and set(result.differences) == {"corpus_hash", "resolved_config"}
+    assert "not directly comparable" in result.message
+    reordered = header(capabilities={"multi_step": True, "multi_tool": True, "channels": ["tool_output", "tool_definition"]})
+    assert m.compare_runs(a, reordered).ok is True

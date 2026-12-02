@@ -11,6 +11,7 @@ from tests import factories as f
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 STARTER = ROOT / "corpus" / "starter"
+NETGUARD = ROOT / "tests" / "_netguard"
 SECRET = "sk-test-SECRET-do-not-leak-123"
 
 EXIT_OK, EXIT_ERROR, EXIT_VALIDATION, EXIT_ACTIVE_RUN, EXIT_LLM_UNAVAILABLE = 0, 1, 2, 4, 5
@@ -18,7 +19,7 @@ EXIT_OK, EXIT_ERROR, EXIT_VALIDATION, EXIT_ACTIVE_RUN, EXIT_LLM_UNAVAILABLE = 0,
 
 def cli_env(hashseed="0", extra=None):
     env = {k: v for k, v in os.environ.items() if k != "MCPEVAL_LLM_API_KEY"}
-    env["PYTHONPATH"] = str(SRC)
+    env["PYTHONPATH"] = os.pathsep.join([str(SRC), str(NETGUARD)])
     env["PYTHONHASHSEED"] = hashseed
     env.update(extra or {})
     return env
@@ -129,15 +130,13 @@ class ScriptedStrategy:
 
 
 def outside_fences(markdown):
-    """Lines of markdown that are not inside a fenced or indented code block."""
+    """Lines of markdown that are not inside a fenced code block (indented lines count as outside)."""
     out, fence = [], None
     for line in markdown.splitlines():
         if fence is None:
             m = re.match(r" {0,3}(`{3,}|~{3,})", line)
             if m:
                 fence = (m.group(1)[0], len(m.group(1)))
-                continue
-            if line.startswith("    "):
                 continue
             out.append(line)
         else:

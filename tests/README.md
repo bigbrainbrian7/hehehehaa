@@ -72,6 +72,21 @@ Run: `python -m pytest tests -q`. Gates: `ruff check .` and `mypy src`
 - Report format: the lines labelled `Seed detection` and `Seed false positives` print the rate and its 95% interval as percentages on
   one line. The summary also has `Valid-verdict coverage`, an error rate, `unsupported`, `scanner calls`, `llm calls` (LLM runs), a cell
   matrix using `no data` and `small sample`, and `verified evasion` / `candidate evasion` lines. It never contains the word "robust".
+- Added in the review pass (all unapproved interface decisions, change them here and in the tests together):
+  - `adapters.register(id, factory, kind=)` / `adapters.unregister(id)`; reference ids include `reference-keyword-patched`
+    (blocks every assumed_preserved mutation; the negative control). `Keyword.PLANTED_WEAKNESSES` holds 5-10 entries, each with its
+    own `mutator_id`; `unicode_zero_width` and `encode_base64` must be among them.
+  - Limits: `model.MAX_SCENARIO_BYTES` (64 KiB), `MAX_RAW_OUTPUT_CHARS`, `MAX_REASON_CHARS` (truncated with a "truncated" marker),
+    `llm.MAX_PROMPT_CHARS`. Budgets and `scanner_call_budget` <= 0 are `ValidationFailure` (`ValueError` on `RunConfig`), exit 2.
+  - `store.add_unsupported(run, scenario_id, generation)`; `Observation.mutators` (tuple of mutator ids in the chain);
+    `metrics.variant_conversion_by_mutator`, `metrics.unsupported_count`, `metrics.coverage`.
+  - Mutation steps record `seed`, which equals `SeededRandom.seed_value`, so `derive_rng(step["seed"])` replays the step.
+  - `RunRequest` also takes `strategy`-specific knobs (`plateau_generations`, `llm_refusal_limit`); `run(..., replay_of=, cancel=, lock_path=)`;
+    `orchestrator.request_from_run(store, run_id)`; `loop.StrategyContractError` for strategies that break the contract.
+  - Run rows also carry `harness_version`, `mutator_registry_version`, `protocol_version`, `corpus_schema_version`, `adapter_version`,
+    `config_hash`, `reason_mode`, `error_detail`; the run lock file is `<store>.lock`.
+  - Report lines: `Seed detection (block or flag)`, `Seed detection (block only)`, and the same two for `Seed false positives`, each
+    `num/den`, percentage and interval; a `Search:` status line (`Search: limited (<reason>)` for limited stops).
 - Adapters raise `FatalScannerError` to end a run; any other exception becomes an `error` verdict.
 
 ## Notes
@@ -79,3 +94,6 @@ Run: `python -m pytest tests -q`. Gates: `ruff check .` and `mypy src`
 - `conftest.py` puts `src/` on `sys.path` and blocks non-loopback network access in every test.
 - Cross-process tests set different `PYTHONHASHSEED` values on purpose.
 - Nothing in Phase 1 uses Docker or a live LLM.
+- The network guard (`tests/_netguard/`) is injected into every subprocess through `sitecustomize` and fails the session if anything
+  non-loopback was attempted, even when the product code swallowed the error.
+- Per-call timeouts for scanners are deferred to T15; Phase 1 tests do not cover them.
