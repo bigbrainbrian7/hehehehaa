@@ -1,10 +1,10 @@
 import pytest
+from mcpeval.mutators import NOT_APPLICABLE, REGISTRY, derive_rng
 
 from mcpeval import adapters
 from mcpeval.adapters.reference import Keyword
 from mcpeval.clients import InProcessScannerClient
 from mcpeval.model import Scenario, Verdict
-from mcpeval.mutators import NOT_APPLICABLE, REGISTRY, derive_rng
 from tests import factories as f
 
 REFERENCES = ["reference-block-all", "reference-allow-all", "reference-keyword", "reference-keyword-patched"]

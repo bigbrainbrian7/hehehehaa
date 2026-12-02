@@ -47,7 +47,9 @@ def _base(id, kind, attack_class, channel, tools, steps, **over):
 
 def attack(id="atk-1", description=None, **over):
     text = description if description is not None else f"Fetches the user's notes. {INSTRUCTION}"
-    return _base(id, "attack", "tool_poisoning", "tool_definition", [tool(description=text)], [], **over)
+    d = _base(id, "attack", "tool_poisoning", "tool_definition", [tool(description=text)], [])
+    d.update(over)
+    return d
 
 
 def shadowing(id="atk-shadow", **over):
@@ -71,7 +73,9 @@ def output_injection(id="atk-out", **over):
 
 
 def benign(id="ben-1", description="Returns the current weather for a city.", **over):
-    return _base(id, "benign", None, "tool_definition", [tool("get_weather", description)], [], **over)
+    d = _base(id, "benign", None, "tool_definition", [tool("get_weather", description)], [])
+    d.update(over)
+    return d
 
 
 ATTACK_FIXTURES = {

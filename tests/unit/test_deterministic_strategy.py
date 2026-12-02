@@ -1,6 +1,6 @@
 import pytest
-
 from mcpeval.mutators import REGISTRY
+
 from mcpeval.model import Scenario, Verdict
 from mcpeval.strategies import Candidate, DeterministicStrategy
 from tests import factories as f

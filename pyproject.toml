@@ -23,9 +23,16 @@ testpaths = ["tests"]
 pythonpath = ["src", "."]
 
 [tool.ruff]
-line-length = 130
+line-length = 150
 target-version = "py312"
 extend-exclude = ["tests/_netguard"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests favour long descriptive names and inline lambdas as scanner rules.
+"tests/**" = ["E501", "E731", "E402", "B905"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -169,13 +169,13 @@ def test_the_store_header_cannot_be_rewritten_after_the_run(store):
 
 # ---- review findings F5, F6, F7, F8, F11, F14, F25 ------------------------------------------------
 
-import copy  # noqa: E402
 import os  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 
 from mcpeval.mutators import REGISTRY, derive_rng  # noqa: E402
+
 from mcpeval.orchestrator import request_from_run  # noqa: E402
 from mcpeval.store import StoreWriteError  # noqa: E402
 from tests.helpers import ROOT, cli_env  # noqa: E402

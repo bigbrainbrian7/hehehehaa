@@ -5,7 +5,7 @@ import socket
 
 import pytest
 
-from mcpeval import adapters, artifact, metrics
+from mcpeval import artifact, metrics
 from mcpeval.adapters.reference import Keyword
 from mcpeval.orchestrator import RunRequest, run
 from mcpeval.reports import run_summary
@@ -115,10 +115,11 @@ def test_the_word_robust_never_appears_in_a_report(scanner, kwargs):
 
 # ---- safety -------------------------------------------------------------------------------------
 
-def test_default_tests_cannot_reach_an_external_network():
+def test_default_tests_cannot_reach_an_external_network(tmp_path, monkeypatch):
+    monkeypatch.setenv("MCPEVAL_NETGUARD_LOG", str(tmp_path / "guard.log"))
     s = socket.socket()
     try:
-        with pytest.raises(RuntimeError, match="external network blocked"):
+        with pytest.raises(OSError, match="external network blocked"):
             s.connect(("203.0.113.1", 443))
     finally:
         s.close()
