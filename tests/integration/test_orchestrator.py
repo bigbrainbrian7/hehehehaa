@@ -169,7 +169,6 @@ def test_the_store_header_cannot_be_rewritten_after_the_run(store):
 
 # ---- review findings F5, F6, F7, F8, F11, F14, F25 ------------------------------------------------
 
-import copy  # noqa: E402
 import os  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
@@ -226,7 +225,11 @@ def test_every_variant_has_complete_lineage_that_reproduces_it(store):
             assert out is not None and out.content_hash
             rebuilt = out
         assert rebuilt.content_hash == v.content_hash, f"{v.id}: recorded mutations do not reproduce it"
-        assert len(v.mutations) == sum(1 for _ in _chain(scenarios, v))
+        # One action is one mutator or an ordered pair (design.md:375), and a child extends its parent's chain.
+        parent = scenarios[v.parent_id]
+        added = len(v.mutations) - len(parent.mutations)
+        assert 1 <= added <= 2, f"{v.id}: action recorded {added} mutations"
+        assert v.mutations[: len(parent.mutations)] == parent.mutations, f"{v.id}: chain does not extend its parent"
 
 
 def _chain(scenarios, s):

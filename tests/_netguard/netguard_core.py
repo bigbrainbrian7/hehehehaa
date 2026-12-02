@@ -21,6 +21,8 @@ def _log(kind, target):
 
 def _check(kind, address):
     host = address[0] if isinstance(address, tuple) and address else None
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
     if isinstance(host, str) and host not in _LOCAL:
         _log(kind, address)
         raise OSError(f"external network blocked in tests: {address!r}")

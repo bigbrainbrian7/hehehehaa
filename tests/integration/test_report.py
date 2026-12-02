@@ -11,7 +11,7 @@ from mcpeval.orchestrator import RunRequest, run
 from mcpeval.reports import run_summary
 from mcpeval.store import Store
 from tests import factories as f
-from tests.helpers import STARTER, make_child, new_run, outside_fences, seeds
+from tests.helpers import STARTER, new_run, outside_fences, seeds
 
 FORBIDDEN_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85  ‪-‮⁦-⁩]")
 HOSTILE = {

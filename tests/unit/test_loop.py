@@ -13,7 +13,7 @@ def attack_blocked(s, attempt):
     return "block" if s.kind == "attack" else "allow"
 
 
-def search(store, scenarios, rule=attack_blocked, strategy=None, retry=True, **cfg):
+def search(store, scenarios, rule=attack_blocked, strategy=None, **cfg):
     config = RunConfig(seed=cfg.pop("seed", 1), **cfg)
     client = FakeScannerClient(rule)
     strategy = strategy or ScriptedStrategy()
@@ -215,7 +215,6 @@ def test_loop_does_not_import_docker_sqlite_store_mutators_or_llm_code():
 
 from mcpeval.loop import StrategyContractError  # noqa: E402
 from mcpeval.model import Scenario  # noqa: E402
-from tests import factories as f  # noqa: E402
 
 
 @pytest.mark.parametrize("budget", [0, -1])

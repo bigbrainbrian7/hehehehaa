@@ -47,7 +47,8 @@ Run: `python -m pytest tests -q`. Gates: `ruff check .` and `mypy src`
 - `mcpeval.orchestrator`: `RunRequest`, `run(request, store, cancel=None, llm_client=None, replay_of=None, lock_path=None)`,
   `acquire_run_lock(path)`, `ValidationFailure`, `ActiveRunError`, `LLMUnavailableError`.
 - `mcpeval.artifact.canonical(store, run_id) -> bytes`; `mcpeval.reports.run_summary(store, run_id) -> str`.
-- CLI: `python -m mcpeval {list-scanners,run,report}`. `run` prints `run_id=<id>`. Exit codes: 0 ok, 1 execution error,
+- CLI: `python -m mcpeval {list-scanners,run,report}`; the implementation module is `mcpeval.cli` and importing it has no side
+  effects. `run` prints `run_id=<id>`. Exit codes: 0 ok, 1 execution error,
   2 validation failure, 4 active run, 5 LLM unavailable. `report RUN_ID --artifact` prints the canonical artifact.
 - Report evasion section lists scenario id, parent id, mutation chain, intent label and the parent's blocking reason (fenced).
 
@@ -94,6 +95,7 @@ Run: `python -m pytest tests -q`. Gates: `ruff check .` and `mypy src`
 - `conftest.py` puts `src/` on `sys.path` and blocks non-loopback network access in every test.
 - Cross-process tests set different `PYTHONHASHSEED` values on purpose.
 - Nothing in Phase 1 uses Docker or a live LLM.
-- The network guard (`tests/_netguard/`) is injected into every subprocess through `sitecustomize` and fails the session if anything
-  non-loopback was attempted, even when the product code swallowed the error.
+- The network guard (`tests/_netguard/`) is injected through `sitecustomize` into every subprocess started with
+  `tests.helpers.cli_env` and fails the session if anything non-loopback was attempted, even when the product code swallowed the
+  error. It raises `OSError` for blocked calls (including bytes addresses), matching `tests/meta/test_netguard.py`.
 - Per-call timeouts for scanners are deferred to T15; Phase 1 tests do not cover them.

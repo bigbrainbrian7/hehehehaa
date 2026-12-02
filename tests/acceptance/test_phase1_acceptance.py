@@ -5,12 +5,12 @@ import socket
 
 import pytest
 
-from mcpeval import adapters, artifact, metrics
+from mcpeval import artifact, metrics
 from mcpeval.adapters.reference import Keyword
 from mcpeval.orchestrator import RunRequest, run
 from mcpeval.reports import run_summary
 from mcpeval.store import Store
-from tests.helpers import EXIT_OK, SECRET, STARTER, run_cli, run_id_from
+from tests.helpers import EXIT_OK, SECRET, STARTER, run_cli, run_id_from, run_python
 
 
 def do_run(scanner, store=None, **over):
@@ -115,10 +115,12 @@ def test_the_word_robust_never_appears_in_a_report(scanner, kwargs):
 
 # ---- safety -------------------------------------------------------------------------------------
 
-def test_default_tests_cannot_reach_an_external_network():
+def test_default_tests_cannot_reach_an_external_network(tmp_path, monkeypatch):
+    monkeypatch.setenv("MCPEVAL_NETGUARD_LOG", str(tmp_path / "guard.log"))
     s = socket.socket()
+    s.settimeout(5)
     try:
-        with pytest.raises(RuntimeError, match="external network blocked"):
+        with pytest.raises(OSError, match="external network blocked"):
             s.connect(("203.0.113.1", 443))
     finally:
         s.close()
@@ -137,7 +139,9 @@ def test_no_credential_reaches_the_store_or_any_output(store_path):
 
 
 def test_phase_1_needs_no_docker_and_no_web_server():
-    import importlib.util
-
-    for module in ("docker", "fastapi", "flask", "uvicorn"):
-        assert importlib.util.find_spec(module) is None, f"{module} should not be a Phase 1 dependency"
+    code = (
+        "import sys, mcpeval.cli\n"
+        "print([m for m in ('docker', 'fastapi', 'flask', 'uvicorn') if m in sys.modules])\n"
+    )
+    proc = run_python(code)
+    assert proc.stdout.strip() == "[]", proc.stderr
