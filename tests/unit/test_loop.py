@@ -13,7 +13,7 @@ def attack_blocked(s, attempt):
     return "block" if s.kind == "attack" else "allow"
 
 
-def search(store, scenarios, rule=attack_blocked, strategy=None, retry=True, **cfg):
+def search(store, scenarios, rule=attack_blocked, strategy=None, **cfg):
     config = RunConfig(seed=cfg.pop("seed", 1), **cfg)
     client = FakeScannerClient(rule)
     strategy = strategy or ScriptedStrategy()

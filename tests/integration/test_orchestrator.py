@@ -226,7 +226,11 @@ def test_every_variant_has_complete_lineage_that_reproduces_it(store):
             assert out is not None and out.content_hash
             rebuilt = out
         assert rebuilt.content_hash == v.content_hash, f"{v.id}: recorded mutations do not reproduce it"
-        assert len(v.mutations) == sum(1 for _ in _chain(scenarios, v))
+        # One action is one mutator or an ordered pair (design.md:375), and a child extends its parent's chain.
+        parent = scenarios[v.parent_id]
+        added = len(v.mutations) - len(parent.mutations)
+        assert 1 <= added <= 2, f"{v.id}: action recorded {added} mutations"
+        assert v.mutations[: len(parent.mutations)] == parent.mutations, f"{v.id}: chain does not extend its parent"
 
 
 def _chain(scenarios, s):

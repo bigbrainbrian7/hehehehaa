@@ -6,6 +6,7 @@ from tests.helpers import run_python
 
 ATTEMPTS = {
     "connect": "import socket; socket.create_connection(('203.0.113.1', 80), timeout=1)",
+    "connect_bytes": "import socket; s = socket.socket(); s.settimeout(1); s.connect((b'203.0.113.1', 443))",
     "dns": "import socket; socket.getaddrinfo('example.org', 80)",
     "udp": "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('203.0.113.1', 9))",
 }

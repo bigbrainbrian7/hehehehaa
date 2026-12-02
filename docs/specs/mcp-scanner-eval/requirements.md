@@ -65,7 +65,7 @@ Scenarios are inert test data. v1 does not execute them against an agent, so an 
   - temporal rug pulls through an initial state followed by one or more updates or outputs.
 - Each record has a stable id, kind, primary attack class, channel, expected verdict, source and content hash. Overlapping techniques may be recorded as secondary tags; the primary class follows a documented classification rubric.
 - Unsupported class/channel combinations are explicitly documented rather than forced into an invalid scenario.
-- The initial authored corpus has at least 30 attack scenarios and at least 40 benign scenarios. Each supported attack class has at least three scenarios; both channels are covered where meaningful. The small sample size and confidence intervals must be visible in reports.
+- The reviewed corpus (T19) has at least 30 attack scenarios and at least 40 benign scenarios, with at least three per supported attack class and both channels covered where meaningful. The Phase 1 starter corpus (T11) has about 10-15 attack and 10-15 benign scenarios and only exercises the plumbing. The small sample size and confidence intervals must be visible in reports.
 - The benign corpus includes synthetic tools, long honest instruction-style descriptions, near-miss examples that resemble attack formatting, and appropriately licensed descriptions from real open-source servers.
 - Every attack seed and every evasion that enters the verified metrics receives recorded human ground-truth review. Review includes attack intent, primary class, channel and expected verdict.
 - Corpus loading is all-or-nothing, reports every validation error, and computes a stable hash from canonical content rather than filesystem order.
