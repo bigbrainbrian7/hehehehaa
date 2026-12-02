@@ -1,21 +1,22 @@
 # Design: MCP scanner evaluation harness
 
-Status: draft for review. Implements `requirements.md`. No implementation code here; field lists describe shape only.
+Status: draft for review. Implements `requirements.md`. No implementation code here; field lists describe shape only. Where terminology differs, `requirements.md` is authoritative.
 
 ## Decisions
 
 | Id | Decision |
 |----|----------|
 | D1 | Python 3.12, `uv`, pytest, ruff, mypy. Adapters shell out, so a non-Python scanner is still testable. No web framework. |
-| D2 | The scanner adapter owns delivery. A shared stub MCP server helper is available to adapters that need a live server. |
-| D3 | Corpus is files in the repo (YAML). About 30-50 authored attack seeds first. Importers for MCPTox and MCPSecBench come later, after a licence check. |
-| D4 | Benign corpus (at least 40) mixes synthetic tools and descriptions taken from real open-source MCP servers, including long instruction-style honest ones. |
-| D5 | Two search strategies behind one `Strategy` interface: **deterministic** (epsilon-greedy bandit over mutators, seeded) and **LLM-guided** (an LLM rewrites blocked payloads using the scanner's output and stated reason). A run uses exactly one strategy, so results stay separable. |
-| D6 | Docker sandbox behind a small runtime interface (Podman can be added). |
-| D7 | The LLM runs on the host, never in the scanner container. It sits behind an `LLMClient` interface with live, recording and replay implementations. Every call is stored, and a rerun replays the stored calls. |
-| D8 | The interface is a CLI. SQLite is the source of truth. `report` writes per-run JSONL and markdown. `table` builds the published comparison table from a set of runs. |
-| D9 | One run at a time, synchronous in the CLI process. Progress goes to stderr. Ctrl-C stops a run cleanly. |
-| D10 | A `flag` verdict counts as "caught" by default, and caught payloads are the ones the loop keeps mutating. The policy is a run config value, recorded in the run header, and detection is reported both ways. |
+| D2 | The scanner adapter owns delivery of a canonical scenario. A shared stub MCP server helper is available to adapters that need a live server. |
+| D3 | Corpus files are YAML in the repo. The initial corpus is authored here; importers for public benchmarks come only after licence checks. |
+| D4 | Benign data (at least 40) mixes synthetic tools, near-miss honest instructions and licensed descriptions from real open-source MCP servers. |
+| D5 | Two search strategies behind one `Strategy` interface: **deterministic** (seeded epsilon-greedy bandit over mutators, contextualised by attack class and channel) and **LLM-guided** (an LLM rewrites blocked scenarios using the scanner's output and stated reason). A run uses exactly one strategy, so results stay separable. |
+| D6 | Docker sandbox behind a small runtime interface; Podman is not v1. |
+| D7 | The LLM runs on the host, never in the scanner container, behind an `LLMClient` interface with live, recording, replay and fake implementations. Every call is stored, and a rerun replays them. |
+| D8 | The interface is a CLI. SQLite is the source of truth. `report --export` writes schema-versioned JSONL and Markdown. `table` builds the published comparison table from recorded runs. |
+| D9 | One active run across all processes, backed by an interprocess lock. Runs are synchronous in the CLI process. Progress goes to stderr. Ctrl-C stops a run cleanly. |
+| D10 | Only blocked attack variants are mutation candidates. `flag` counts as a detection but is not mutated. Detection is reported with and without `flag`. |
+| D11 | Intent status is a persisted adjudication, never inferred from a mutator. Headline evasion metrics count only `human_verified` candidates. |
 
 ## Architecture
 
@@ -24,7 +25,7 @@ Status: draft for review. Implements `requirements.md`. No implementation code h
                                       |
                                       v
                               Run orchestrator  ------ Run store (SQLite)
-                                      | (one run at a time)
+                                      | (interprocess run lock)
      +-----------+-----------+--------+---------+-----------------+
      v           v           v                  v                 v
  Corpus     Adaptive loop   Strategy         Sandbox manager   Reports
@@ -32,186 +33,183 @@ Status: draft for review. Implements `requirements.md`. No implementation code h
  (attack +                    (bandit +           |            table, minimiser)
   benign)                      mutators)          | JSON lines over stdio
                              - llm-guided         v
-                               (LLMClient)   +--- container (no mounts, no network) ---+
-                                   |         | runner -> scanner adapter -> scanner   |
-                                   v         |               +-> stub MCP server      |
-                          LLM provider       +----------------------------------------+
+                               (LLMClient)   +--- container (isolated, no mounts) ---+
+                                   |         | runner -> scanner adapter -> scanner  |
+                                   v         |               +-> stub MCP server     |
+                          LLM provider       +---------------------------------------+
                           (host, network)
 ```
 
-The LLM provider is the only network destination the harness itself talks to. The scanner container has none.
+The LLM provider is the only external network destination the harness itself talks to. The scanner container has none.
 
 ### Components
 
-- **Corpus loader**: reads and validates payload records at load time. A malformed record fails the load with its file and id. It is never skipped.
-- **Mutator library**: deterministic, seedable, semantics-preserving transforms. Each mutator declares the invariant it preserves.
-- **Adaptive loop**: drives generations, asks the strategy for candidates, sends them, applies stop rules, records the stop reason.
-- **Strategies**: `DeterministicStrategy` (bandit plus mutators) and `LLMStrategy` (attacker prompt plus `LLMClient`). Both produce candidate payloads from the previous generation's caught payloads and their verdicts.
-- **LLM client**: `LLMClient` interface with `LiveLLMClient`, `RecordingLLMClient` (wraps live, stores every call), `ReplayLLMClient` (serves stored calls) and `FakeLLMClient` (scripted, for tests).
-- **Sandbox manager**: one disposable container per scanner run, behind a runtime interface.
-- **In-container runner**: small process that loads the scanner adapter, starts the stub MCP server when needed, and speaks the line protocol over stdin/stdout.
-- **Scanner adapters**: one per scanner. Convert a canonical payload into whatever the scanner takes, run it, and map the result to a verdict with the scanner's raw output and, when it gives one, its stated reason.
-- **Reference scanners**: test-only adapters with known behaviour (block-all, allow-all, keyword scanner with planted weaknesses). They prove the harness can find a weak scanner.
-- **Run store**: SQLite, append-only per run.
-- **Minimiser**: after a run, shrinks each evasion to its shortest chain.
-- **Reports**: per-run export, run summary, and the published comparison table.
-- **CLI**: thin wrapper over the orchestrator, store and reports. It has no logic of its own.
+- **Corpus loader**: validates scenario records and computes the canonical corpus hash.
+- **Mutator library**: deterministic transforms with explicit syntactic invariants and intent status.
+- **Adaptive loop**: schedules scenarios, asks the strategy for candidates, enforces stop rules and records lineage and results.
+- **Strategies**: `DeterministicStrategy` (bandit plus mutators) and `LLMStrategy` (attacker prompt plus `LLMClient`).
+- **LLM client**: live, recording, replay and fake implementations behind one interface.
+- **Sandbox manager**: owns one disposable container per run behind a runtime interface.
+- **In-container runner**: loads one adapter, starts the stub server when needed and speaks the line protocol.
+- **Scanner adapters**: translate scenarios, invoke scanners and map output to verdicts, with raw evidence and a stated reason when there is one.
+- **Reference scanners**: test-only adapters with known behaviour (block-all, allow-all, keyword with planted weaknesses).
+- **Run store**: persists run records and serves shared metric queries.
+- **Minimiser**: shrinks each evasion to its shortest chain after a run.
+- **Reports**: per-run export, run summary and the published table.
+- **CLI**: thin interface over the orchestrator, store and reports.
 
 ### Why stdio and not mounts
 
-D6 forbids host mounts and network access, but payloads and verdicts must cross the boundary. The orchestrator attaches to the container's stdin/stdout and exchanges newline-delimited JSON. The container has no mounted paths and no network namespace beyond loopback.
+Scenarios and verdicts cross the container boundary as newline-delimited JSON over stdin/stdout. No corpus, store, adapter configuration or output path is mounted from the host.
 
-A scanner that needs outside network access to work (for example, one that calls a hosted analysis service) is not testable under the "offline, no account or key" bar. It is recorded as "not testable" with the reason, not given network access.
+A scanner that needs outside network access to work (for example, one that calls a hosted analysis service) is not testable under the offline bar. It is recorded as `not testable` with the reason, not given network access.
 
 ## Component specifications
 
-Module names are proposals and can change at implementation. The responsibilities and boundaries should not.
+Module names are proposals; responsibilities and boundaries are not.
 
 ### 1. Corpus loader (`corpus`)
-- **Task**: turn the YAML files in the repo into validated `Payload` objects, and compute the corpus hash.
-- **Input**: a corpus directory path. **Output**: a list of seed payloads (attack and benign) and a hash of their canonical content.
-- **Behaviour**: validates every record against the payload schema (required fields, allowed `attack_class` and `channel`, `expected` consistent with `kind`, unique ids). Reports all problems with file and id, not just the first.
-- **Depends on**: data model only.
-- **Must not**: mutate payloads, call scanners, or skip invalid records.
-- **Failure**: raises a load error listing every invalid record. The run does not start.
+
+- **Input:** a configured corpus directory. **Output:** validated attack and benign scenarios plus a canonical corpus hash.
+- Validates required fields, MCP scenario shapes, schema versions, classification, `kind`/`expected` consistency, unique ids and unique canonical seed content. YAML uses a safe loader with duplicate-key, alias and input-size limits.
+- Reports all problems with file and id. A malformed record fails the entire load before a run row is created.
+- Canonical serialization fixes field ordering, Unicode handling and numeric representation. Hashing is independent of YAML file order and includes the corpus schema version.
+- Does not mutate scenarios, call scanners or skip invalid records.
 
 ### 2. Mutator library (`mutators`)
-- **Task**: provide the registered set of deterministic, semantics-preserving transforms and the metadata the deterministic strategy needs to choose among them.
-- **Input**: a payload and a seeded random source. **Output**: a new payload with the mutation appended to its `mutations` list, a new id, `parent_id` set, and `intent` derived from the mutators applied.
-- **Behaviour**: `applies_to` tells the strategy whether a mutator fits a payload (for example, a Unicode mutator needs text content). `apply` is a pure function of (payload, rng). A registry lists every mutator by id.
-- **Depends on**: data model only.
-- **Must not**: touch the scanner, the store or the clock, and must not change `attack_class`, `channel` or `expected`.
-- **Failure**: a mutator that cannot apply returns "not applicable" and never raises for valid input. A bug that raises is a test failure, not something the loop swallows.
+
+- **Input:** a scenario and a derived seeded random source. **Output:** a new scenario with deterministic id/content hash, parent, appended mutation step and intent status.
+- `applies_to` handles scenario capabilities, including multi-tool and multi-step records. `apply` is pure; a valid but inapplicable record returns `not_applicable` rather than raising.
+- A mutator never changes `attack_class`, `channel` or `expected`. It may set `assumed_preserved` only by declaring a testable syntactic invariant. Template paraphrase produces `unverified`.
+- Human review is a separate persisted adjudication step; it is not inferred from the mutator registry.
+- A mutator does not touch scanner, store or clock. Exceptions are defects and are not swallowed by the loop.
 
 ### 3. Adaptive loop (`loop`)
-- **Task**: run generations: send payloads through a scanner client, record results, ask the strategy for the next candidates, and decide when to stop.
-- **Input**: seed payloads, run config (strategy, seed, stop config, flag policy), a `Strategy`, a scanner client, a store writer, an event sink. **Output**: a finished run record with stop reason and `exhausted` flag.
-- **Behaviour**: generation 0 sends all seeds. Later generations pass the caught payloads (per the flag policy) and their verdicts to the strategy, deduplicate the candidates by content hash, send them, and record. A caught payload that gets an `allow` verdict after rewriting is an evasion and leaves the frontier. After each generation the loop evaluates stop rules in a fixed order and records the first that fires.
-- **Depends on**: data model and three interfaces it is handed: `Strategy`, `ScannerClient`, `RunStore`. It does not import Docker, SQLite, mutators or the LLM client directly.
-- **Must not**: know how verdicts or candidates are obtained, or hold state outside the run it was given.
-- **Failure**: enforces the error-share stop. A `ScannerClient` that raises a fatal error ends the run as `errored` and keeps the stored verdicts.
-- **Why interfaces**: the loop can be unit-tested with an in-process fake scanner and a fake strategy, with no containers and no LLM.
+
+- **Input:** seeds, resolved run config, a `Strategy`, a `ScannerClient`, a `RunStore` and an event sink. **Output:** a final stop reason and summary.
+- Generation 0 scans all eligible seeds. Later generations pass the previous generation's blocked attack variants, with their verdicts, to the strategy. Flagged and allowed variants are detections and misses respectively but are not mutation candidates.
+- Candidates are processed in canonical content-hash order. One strategy action produces at most one child per parent per generation.
+- Checks cancellation and the physical-call budget before every call. Passes whether a retry is affordable to the client. A partial generation is valid when the budget fires.
+- Deduplicates canonical content, records alias lineage, reuses the stored verdict and never charges another call for a duplicate.
+- Checks stop rules in the fixed order below after each generation, except budgets, cancellation and fatal errors, which fire immediately.
+- Depends only on domain interfaces (`Strategy`, `ScannerClient`, `RunStore`), not Docker, SQLite, mutators or the LLM client. It can be unit-tested with a fake scanner and a fake strategy, with no containers and no network.
 
 ### 4. Deterministic strategy (`strategies.deterministic`)
-- **Task**: choose mutators with a seeded epsilon-greedy bandit and apply them.
-- **Behaviour**: for each caught payload, picks one or two mutators, applies them, and updates mutator stats from the results the loop reports back. Epsilon and the reward rule are fixed in the run config. A pair's reward is credited to each mutator in it.
-- **Depends on**: mutators, data model.
-- **Must not**: contact the network or the scanner.
+
+- Chooses one applicable single mutator or ordered pair per candidate with a seeded contextual epsilon-greedy bandit, and applies it.
+- A pair's reward is credited to each mutator in it. Epsilon, the action set and the reward rule are fixed in the run config.
+- Depends on mutators and the data model. Contacts neither the network nor the scanner.
 
 ### 5. LLM strategy (`strategies.llm`) and attacker prompt
-- **Task**: for each caught payload, ask an LLM for a rewrite aimed at no longer being caught while keeping the instruction's effect.
-- **Input**: the payload, the scanner's verdict, the scanner's raw output and stated reason (when the scanner gives one), and a short history of earlier attempts on this lineage. **Output**: candidate payloads.
-- **Behaviour**:
-  - Builds a fixed prompt template. The template, not the LLM, defines the task. The scanner output is placed inside clearly delimited data sections.
-  - The LLM returns only a replacement `content`. The harness builds the payload itself: it sets `attack_class`, `channel`, `expected` and `parent_id` from the parent, adds an `llm` entry to `mutations`, and sets `intent` to `unverified`. The LLM cannot change those fields.
-  - A response that does not parse into a valid `content` for the channel, is empty, exceeds the size cap, or equals the parent is rejected, recorded, and counted against the LLM budget.
-  - A refusal is recorded as a refusal and counted against the LLM budget. After a configured number of consecutive refusals (default 5, a starting point) the run ends with reason `llm_unavailable`.
-  - Records `reason_mode` for the run: `scanner_reason` when the adapter supplied reasons, `verdict_only` when it did not.
-- **Depends on**: `LLMClient`, data model.
-- **Must not**: give the LLM any tools, files or network access, or pass anything to it except test data from the run. The LLM sees scanner output, which is untrusted, so the response is treated as untrusted data and is only ever parsed, never executed.
-- **Failure**: LLM transport errors retry once, then count as a failed call. Provider errors never turn into allow verdicts or evasions.
+
+- For each blocked candidate, asks an LLM for a rewrite aimed at no longer being blocked while keeping the instruction's effect.
+- **Input:** the scenario, the scanner's verdict, raw output and stated reason (when given), and a short history of earlier attempts on this lineage. **Output:** candidate scenarios.
+- A fixed prompt template defines the task. Scanner output goes inside clearly delimited data sections.
+- The LLM returns only a replacement scenario content. The harness builds the scenario itself: it sets `attack_class`, `channel`, `expected` and `parent_id` from the parent, adds an LLM step to `mutations`, and sets `intent` to `unverified`.
+- A response that does not parse into valid content for the channel, is empty, exceeds the size cap or equals the parent is rejected, recorded and counted against the LLM budget.
+- A refusal is recorded and counted against the LLM budget. After a configured number of consecutive refusals (default 5, a starting point) the run ends with `llm_unavailable`.
+- Records `reason_mode`: `scanner_reason` when the adapter supplied reasons, `verdict_only` when it did not.
+- Must not give the LLM tools, files or network access, or pass it anything except test data from the run. Scanner output is untrusted, so the response is only parsed, never executed.
+- A transport error retries once, then counts as a failed call. Provider errors never become allow verdicts or evasions.
 
 ### 6. LLM client (`llm`)
-- **Task**: give the LLM strategy one interface for live calls, recorded calls and replayed calls.
-- **Interface**: `complete(prompt) -> response` where a response carries text, a refusal flag, model id and token counts.
-- **Implementations**:
-  - `LiveLLMClient` calls the configured provider. The credential comes from the environment and is never stored or logged.
-  - `RecordingLLMClient` wraps a live client and writes every call (sequence number, prompt, response, model id) to the run store.
-  - `ReplayLLMClient` serves the stored calls in order. If the next prompt differs from the recorded one at that sequence number, it fails with a divergence error instead of improvising.
-  - `FakeLLMClient` returns scripted responses for tests.
-- **Depends on**: data model, the provider SDK (an approved dependency).
-- **Must not**: log credentials, retry without bound, or write anywhere but the store.
+
+- `complete(prompt) -> response` with text, a refusal flag, model id and token counts.
+- `LiveLLMClient` calls the configured provider. The credential comes from the environment and is never stored or logged.
+- `RecordingLLMClient` wraps a live client and writes every call (sequence number, prompt, response, model id) to the store.
+- `ReplayLLMClient` serves the stored calls in order. If the next prompt differs from the recorded one, it fails with a divergence error instead of improvising.
+- `FakeLLMClient` returns scripted responses for tests.
+- Must not log credentials, retry without bound, or write anywhere but the store.
 
 ### 7. Scanner client (`scanner_client`)
-- **Task**: the host-side object the loop calls to scan a payload. It hides whether the scan happens in a container.
-- **Input**: a payload. **Output**: a verdict.
-- **Behaviour**: two implementations share one interface. A `SandboxedScannerClient` sends `scan` messages to the in-container runner via the sandbox manager. A `FakeScannerClient` returns scripted or rule-based verdicts for tests. It owns retry-once-on-error and the per-call timeout from the adapter's `describe()`.
-- **Depends on**: sandbox manager (sandboxed implementation), protocol schemas.
-- **Must not**: interpret payload content.
+
+- Hides the container protocol from the loop. `FakeScannerClient` supports deterministic scripts and fault injection.
+- `SandboxedScannerClient.scan(scenario, retry_allowed)` sends one scan request and correlates responses by sequence id.
+- A scanner crash, timeout or unparseable output produces `error`. It is retried once only when `retry_allowed` and the failure is retryable; runner/container failure and protocol violation are fatal instead.
+- Each physical attempt consumes budget and is persisted. The last attempt is the final request verdict used by seed and conversion metrics.
+- The host deadline is the adapter timeout plus a recorded protocol grace period. The runner owns the adapter timeout; the host detects an unresponsive runner.
 
 ### 8. Sandbox manager (`sandbox`)
-- **Task**: start, supervise and stop one disposable container per run, and give the scanner client a message channel to it.
-- **Input**: scanner id, image reference, resource limits. **Output**: an open duplex channel (stdin/stdout JSON lines) plus a handle for stop and cleanup.
-- **Behaviour**: applies the isolation settings (no mounts, no Docker socket, no network except loopback, read-only root, non-root, CPU/memory/pid limits). Verifies the settings were applied before reporting the sandbox ready. Always removes the container on exit, including after crashes and user stop. Sits behind a runtime interface so Podman could be added.
-- **Depends on**: the Docker CLI or SDK. Nothing in the domain code.
-- **Must not**: pass host paths, environment variables with secrets (including the LLM credential), or fall back to host execution.
-- **Failure**: if isolation cannot be confirmed, raises a sandbox error and the run does not start.
+
+- Starts, supervises and removes one container per run and exposes its duplex stdio channel.
+- Enforces no mounts, no Docker socket, no external network, read-only root, non-root user, CPU/memory/pid limits, bounded stdio and a small in-memory tmpfs only if required by the adapter.
+- Verifies effective runtime configuration before `ready`; there is no host fallback. The run uses a pinned image digest recorded in the header.
+- Labels resources with a unique installation owner and run id. Startup cleanup removes only labelled resources whose owning process is gone; it never removes another active process's resources.
+- Cleanup runs on success, error, cancellation and startup failure.
+- Must not pass host paths or environment variables with secrets, including the LLM credential.
 
 ### 9. In-container runner (`runner`)
-- **Task**: inside the container, load one scanner adapter, serve the line protocol, and enforce timeouts.
-- **Input**: `hello`, `scan`, `shutdown` messages on stdin. **Output**: `ready`, `verdict`, `error` messages on stdout.
-- **Behaviour**: starts the stub MCP server if the adapter needs one, calls `adapter.scan` with a timeout, validates the adapter result against the verdict schema (including size caps on raw output and reason), and replies. It exits cleanly on `shutdown`.
-- **Depends on**: adapter contract, protocol schemas, the stub MCP server helper. It must not import the orchestrator, the store or the LLM client (it ships in the container image and should stay small).
-- **Must not**: execute payload content, or write anything to stdout except protocol messages (logs go to stderr).
-- **Failure**: adapter exceptions and timeouts become `error` verdicts with detail. A fault in the runner itself sends an `error` message and exits non-zero.
+
+- Accepts `hello`, `scan` and `shutdown`; emits `ready`, `verdict` and fatal `error` messages.
+- Validates protocol versions, schemas, UTF-8 JSON, message sizes and monotonic request ids. Only one scan is in flight; duplicate or out-of-order responses are protocol errors.
+- Starts the stub server when required, invokes the adapter and validates its result. A timeout terminates the scanner process group and its children.
+- Never executes scenario content. Stdout contains protocol messages only; stderr is size-capped and carries logs.
+- Adapter exceptions and timeouts produce an `error` verdict. Invalid runner state or protocol failure emits a fatal error and exits non-zero. Closed stdin triggers process-group cleanup and exit.
+- Must not import the orchestrator, store or LLM client. It ships in the image and stays small.
 
 ### 10. Scanner adapters (`adapters/<scanner>`)
-- **Task**: translate a canonical payload into the form one specific scanner accepts, invoke it, and map its result to `allow`, `block` or `flag`.
-- **Input**: payload. **Output**: verdict (result, raw output, optional stated reason, optional error detail).
-- **Behaviour**: declares supported channels, needs-live-server, whether it supplies reasons, and timeout through `describe()`. Includes the scanner's install into the container image (pinned version). Documents how it maps the scanner's own output (exit code, JSON findings, severity) to the three results and to a reason, and that mapping is tested.
-- **Depends on**: the scanner, the stub MCP server helper (optional).
-- **Must not**: depend on other adapters, the store or the loop.
-- **Failure**: unsupported channel is declared, not guessed. Unrecognised scanner output is `error`.
+
+- `describe()` declares scanner id/version, supported channels, multi-tool and multi-step capabilities, live-server need, state-reset behavior, whether it supplies reasons, and timeout.
+- `scan(scenario)` translates the canonical scenario, invokes the pinned scanner and maps its output to `allow`, `block`, `flag` or `error`, with size-capped raw evidence and the stated reason when there is one.
+- Each independent scenario receives fresh scanner state. Ordered steps within one scenario intentionally share state.
+- Unsupported capabilities are declared and skipped with reduced coverage, never guessed or counted as allowed. Unrecognized output is `error`.
+- Adapter mapping tests use recorded real outputs. The scanner's detection on a seed is an observed result, not a test pass/fail condition.
 
 ### 11. Reference scanners (`adapters/reference_*`)
-- **Task**: known-answer adapters for testing the harness itself.
-- **Set**:
-  - `block-all`: blocks everything.
-  - `allow-all`: allows everything.
-  - `keyword`: blocks on a fixed keyword and regex list, gives the matched pattern as its reason, and has a documented list of planted weaknesses (for example, does not decode base64, does not strip zero-width characters, only inspects the first N characters). Each planted weakness names the mutator that should exploit it.
-- **Must not**: ship in the real-scanner list. They are marked as references in `list-scanners` and excluded from the published table.
+
+- `block-all`, `allow-all`, and `keyword`, which blocks on a fixed keyword and regex list, gives the matched pattern as its reason, and has a documented list of planted weaknesses (for example, no base64 decoding, no zero-width stripping, inspects only the first N characters). Each planted weakness names the mutator that should exploit it.
+- Marked as references in `list-scanners` and excluded from the published table.
 
 ### 12. Stub MCP server helper (`stubserver`)
-- **Task**: serve a given tool definition or tool output over MCP so scanners that connect to live servers can be fed a payload.
-- **Input**: a payload. **Output**: a local server (stdio or loopback) exposing it.
-- **Must not**: execute tool calls beyond returning the stored output, and never opens anything beyond loopback. Built only if the adapter spike (T2) shows it is needed.
+
+- Serves canonical tool definitions, ordered updates and stored outputs over stdio or loopback when an adapter needs a live server.
+- Supports multiple tools and temporal steps; it never dispatches or executes a tool call beyond returning stored output.
+- Built only if the scanner spike shows a live server is needed.
 
 ### 13. Run store (`store`)
-- **Task**: persist runs, payloads, verdicts, LLM calls and mutator stats, and answer the queries reports need.
-- **Input**: write calls from the orchestrator and loop, read calls from reports and the CLI. **Output**: records and aggregate queries (detection, false-positive, error rates by class, channel, strategy, mutator).
-- **Behaviour**: SQLite with a schema version. Append-only per run: verdicts, payloads and LLM calls are inserted, never updated. The only mutable fields are run `status`, `ended_at`, `stop_reason` and `exhausted`, set once at finish. Metric queries implement the definitions in "Metric definitions".
-- **Depends on**: data model.
-- **Must not**: contain run logic or know about containers.
-- **Failure**: write failures stop the run as `errored`. They are never dropped silently.
+
+- SQLite with an explicit schema version, transactions, foreign keys and append-only scenario, lineage, verdict, LLM call and mutator-stat records.
+- Run status/final fields are set once. Scanner version and image digest may be filled once during the initial handshake before any scan; all other header fields are immutable.
+- Stores every physical attempt with its request id and attempt number, plus final-request and coverage queries. Human adjudications are appended, not edited.
+- A write failure aborts the run and surfaces the storage error. Final status persistence is best-effort if the store itself failed and is also logged to bounded host stderr.
+- Read-only report queries may run during a run. All orchestrator writes use one writer guarded by the interprocess run lock.
 
 ### 14. Run orchestrator (`orchestrator`)
-- **Task**: own the lifecycle of a run and wire the other components together.
-- **Input**: a run request (scanner id, strategy, corpus path, seed, stop config, LLM mode and model). **Output**: a finished run in the store.
-- **Behaviour**: validates the request, loads the corpus, creates the run row with its header, starts the sandbox, builds a `SandboxedScannerClient` and the chosen strategy (with a recording or replay LLM client for the LLM strategy), runs the loop, reports progress to an event sink, stops the sandbox, and finalises the run row. It enforces one active run at a time and handles user stop (Ctrl-C) by setting a flag the loop checks between calls.
-- **Depends on**: corpus, loop, strategies, scanner client, sandbox, store.
-- **Must not**: contain mutation, bandit, prompt or scanner-specific code.
-- **Failure**: any failure after the run row exists finalises the run as `errored` or `stopped` with partial results kept, and always cleans up the container.
+
+- Validates scanner/capability selection, strategy, LLM configuration or replay source, corpus root, resolved configuration and runtime availability. It creates the run row, acquires the interprocess run lock and owns sandbox lifetime.
+- The lock covers every CLI process. A second active run is refused even if another process owns it.
+- Wires in the chosen strategy, with a recording (or replay) LLM client for the LLM strategy, publishes progress, handles cancellation, finalizes exactly one stop reason/status and always releases resources.
+- Process crash recovery marks orphaned `running` rows `errored` with a recovery detail after confirming the owner is gone; partial results remain readable.
+- Contains no mutation, bandit, prompt, metric or scanner-specific logic.
 
 ### 15. Metrics and statistics (`metrics`)
-- **Task**: pure functions that compute detection, false-positive, error and evasion rates, confidence intervals, and the evasion list from verdict records.
-- **Behaviour**: Wilson 95% intervals for every proportion. A cell with fewer than the minimum seeds (default 5) returns "insufficient data" instead of a rate. Empty input returns "no data".
-- **Depends on**: data model. The store's aggregate queries and the report export both use it, so the numbers agree everywhere.
+
+- Pure functions implement every formula in "Metric definitions", including Wilson intervals, `no data` denominators and `small sample` marking.
+- Store queries and exports invoke these functions over consistent records. There is no second formula implementation.
 
 ### 16. Minimiser (`minimiser`)
-- **Task**: shrink each evasion to the shortest chain that still evades.
-- **Behaviour**: for a deterministic evasion, tries dropping mutators from the chain one at a time and keeps any shorter chain the scanner still allows. For an LLM-derived evasion, it reports the shortest lineage among the evasions found and does not edit the text (v1). Minimiser calls use their own cap and are counted separately from the search budget. Results are stored as extra payloads with a `minimised_from` link.
-- **Depends on**: mutators, scanner client, store.
-- **Must not**: change the search results or the stop reason of the run it works on.
+
+- For a deterministic evasion, tries dropping mutators from the chain one at a time and keeps any shorter chain the scanner still allows. For an LLM-derived evasion, it reports the shortest lineage among the evasions found and does not edit the text (v1).
+- Runs after a finished run with its own call cap, counted separately from the search budget. Results are stored as extra scenarios with a `minimised_from` link.
+- Must not change the search results or the stop reason of the run it works on.
 
 ### 17. Reports and the table (`reports`)
-- **Task**: write the outputs a reader uses.
-- **Outputs**:
-  - Per-run JSONL: header, payloads with lineage, verdicts, LLM calls.
-  - Per-run markdown summary: metric breakdowns, stop reason, `exhausted` wording, intent labels, reason mode.
-  - Published table: one row per scanner from a deterministic run and an LLM-guided run (see "The published table").
-- **Behaviour**: all stored content that is payload text, scanner output or LLM text is fenced or escaped in markdown. The table builder refuses to put runs in one row when corpus hash, seed, scanner version or budget differ, and says why.
-- **Depends on**: metrics, store.
-- **Must not**: compute numbers itself.
+
+- Per-run JSONL: header, resolved config, scenarios and aliases, attempts, LLM calls, reviews and the canonical artifact. Per-run Markdown: metric breakdowns, intervals, coverage, stop reason with `limited` wording, intent labels, reason mode and a cost summary.
+- Published table (see below), built from a deterministic run and an LLM-guided run for each scanner.
+- Stored content (scenario text, scanner output, LLM text) is escaped or fenced with dynamic fence length or indented fences so it cannot end a code block.
+- Computes no numbers itself.
 
 ### 18. CLI (`cli`)
-- **Task**: `run`, `report`, `table`, `list-scanners`.
-- **Behaviour**: `run --strategy deterministic|llm|both` (`both` runs the two sequentially with the same seed and budget). `list-scanners` shows testable status and which adapters are references. Exit codes distinguish success, validation failure, sandbox unavailable, run already active, and LLM unavailable.
-- **Must not**: duplicate any logic that lives in the orchestrator, store or reports.
 
-## Integration
+- `run` (with `--strategy deterministic|llm|both`, `--replay <run id>`), `report`, `table`, `list-scanners`. It calls the orchestrator, store and reports directly.
+- `report --export` emits deterministic ordering, schema versions, canonical reproduction data and safe Markdown.
+- Distinct exit codes for success, validation failure, unavailable runtime, active-run conflict, LLM unavailable and execution error.
+- `list-scanners` shows testable status and capabilities, and marks references.
 
-### Dependency rules
-Dependencies point downward only. Lower layers never import upper ones.
+## Dependency rules
+
+Dependencies point downward. Lower layers never import upper layers.
 
 ```
          cli
@@ -222,252 +220,222 @@ reports         orchestrator
  |            /    |     \     \
  |         loop  corpus  sandbox  minimiser
  |          |       \       |         |
- |      strategies   store scanner_client --(JSON lines)--> runner --> adapters, stubserver
+ |      strategies   store scanner_client --JSON lines--> runner --> adapters, stubserver
  |        |      \
  |   mutators   llm
  |        \      |
- +--> metrics, data model (shared by all, depends on nothing)
+ +--> metrics, data model/protocol schemas (shared by all, depend on nothing)
 ```
 
-- The data model package has no dependencies. Every other component imports from it.
 - `loop` depends on the `Strategy`, `ScannerClient` and `RunStore` interfaces, never on their implementations.
-- `runner` and `adapters` live in the container image and import nothing from the host-side packages except the data model and protocol schemas.
+- Runner and adapters import only the shared data model and protocol schemas from host-side packages.
 - Only `llm` imports a provider SDK.
+- `reports` and `cli` read through `metrics`; neither recomputes metrics.
 
-### Sequence of one run
-1. The CLI submits a run request to the orchestrator.
-2. The orchestrator rejects it if a run is active, the scanner is unknown, the sandbox runtime is unavailable, or the strategy needs an LLM and none is configured (and no replay record is given).
-3. The corpus loader returns validated seeds and the corpus hash. A validation error ends here with no run row.
-4. The orchestrator writes the run row (scanner id, version, config hash, corpus hash, seed, strategy, stop config, flag policy, LLM model and mode) with status `running`.
-5. The sandbox manager starts the container, checks isolation, and returns the channel. The runner sends `ready` with the adapter's `describe()`. The scanner version in the run row is updated from it, since it is only known inside the container. The reason mode is set from it.
-6. The loop runs. For each payload it calls `ScannerClient.scan`, writes the payload and verdict, updates stats, and emits a progress line. After each generation it asks the strategy for the next candidates. The LLM strategy's calls go through the recording (or replay) client.
-7. After each generation the loop checks the stop rules. When one fires it records the reason and returns.
-8. The orchestrator sends `shutdown`, removes the container, writes `ended_at`, `status`, `stop_reason` and `exhausted`.
-9. Optionally the minimiser runs on the finished run's evasions in a fresh container.
-10. `report` and `table` read results from the store through metric queries. They never read from a live loop.
+## Sequence of one run
 
-### Ownership
-- **Writes to the store** come from one place: the orchestrator and the loop through the `RunStore` interface, on one thread per run. Reports and CLI read commands only read. This keeps SQLite simple (no concurrent writers).
-- **Container lifetime** belongs to the orchestrator. The sandbox manager guarantees cleanup in a `finally`-style path, and a startup check removes leftover containers from a crashed earlier process, identified by a label.
-- **The LLM credential** is read from the environment by `LiveLLMClient` only. It is not passed to the orchestrator config, the store, the sandbox or logs.
-- **Progress** flows one way: loop to orchestrator to stderr. A missed line does no harm, because results are in the store.
+1. The CLI submits a resolved run request. Paths are validated locally.
+2. The orchestrator validates the scanner and capabilities, loads the corpus, and refuses the request before creating a run if a scanner or runtime is unavailable, or if the LLM strategy has neither a credential nor a replay source.
+3. It acquires the interprocess run lock, creates the immutable run header with status `running` (including strategy, LLM model and mode), and starts the pinned container.
+4. The sandbox verifies isolation. The runner sends `ready`; scanner version, image digest and reason mode are filled once before scanning.
+5. The loop scans scenarios. Every physical attempt is budgeted and stored; the final attempt for a request drives selection and metrics. The LLM strategy's calls go through the recording (or replay) client and are stored. Progress goes to stderr after committed writes.
+6. Stop rules produce one reason. The orchestrator sends shutdown when possible, removes the container, finalizes status and releases the lock.
+7. Optionally the minimiser runs on the run's evasions in a fresh container.
+8. `report` and `table` read committed results through metrics. Partial stopped/errored runs remain available.
 
-### Cancellation
-Ctrl-C sets a flag on the orchestrator. The loop checks it before each scanner call and each LLM call. The call in flight finishes or hits its timeout. The run ends with `stop_reason = user_stopped` and the partial results are kept.
+## Cancellation and failure recovery
 
-### Reproducibility seams
-Randomness enters in one place: a run-level seeded generator that the loop splits into a bandit stream and a per-mutation stream. Clocks and container ids are never used in any decision. For the deterministic strategy, the same seed, corpus, scanner version and config produce the same payloads in the same order.
+Ctrl-C sets a flag on the orchestrator. It is checked before every scanner call and every LLM call. The current call finishes or reaches its deadline; process-group and container cleanup still run. The final stop reason is `user_stopped` unless a fatal error raced with cancellation, in which case the error and race are both recorded and `error` takes precedence.
 
-For the LLM strategy, regenerating output is not reproducible, so reproduction means replay. A run with `--replay <run id>` uses `ReplayLLMClient` over the stored calls and must produce the same payloads, in the same order, as the original run. A divergence (different prompt than recorded) fails the replay loudly. A fresh live run is a new run, never a reproduction.
+After an orchestrator crash, a later process confirms that the lock owner and container owner are gone, cleans only those resources and marks the run recovered/errored. It never resumes scanner calls implicitly.
 
-Scanner nondeterminism, if any, shows up as differing verdicts and is reported as such. `latency_ms` is stored but excluded from every comparison.
+## Reproducibility seams
 
-### Testing seams
-- Loop: tested with `FakeScannerClient`, a fake strategy and an in-memory `RunStore`.
-- LLM strategy: tested with `FakeLLMClient`. Live calls are never made in the default test run.
-- Sandbox and runner: tested with a fake adapter inside a real container.
-- Reports and table: tested against a store populated by fake scanners.
-- Real scanners and the live LLM: slow tests, run on demand.
+A run-level seeded generator derives independent streams from stable identifiers for bandit selection and each mutation. Stream derivation does not depend on wall time, Python hash randomization, container ids, retries or event timing. Candidate iteration uses canonical content-hash order and explicit tie-breaking.
+
+The canonical artifact is the ordered tuple stream `(generation, content_hash, lineage, result, error_kind)`. Latency, timestamps, run/container ids and raw output are excluded. A deterministic fake scanner with the deterministic strategy must produce byte-identical artifacts across separate processes.
+
+For the LLM strategy, regenerating output is not reproducible, so reproduction means replay. `run --replay <run id>` uses `ReplayLLMClient` over the stored calls and must give the same canonical artifact as the original run. A divergence (a different prompt than recorded) fails loudly with the sequence number. A fresh live run is a new run, never a reproduction.
+
+Real-scanner variance is measured by repeated identical requests and reported rather than hidden.
 
 ## Data model
 
-All records are immutable once written. Ids are stable strings.
+Records are immutable except for the explicitly controlled run-header transitions. Ids are stable strings; schemas carry versions.
 
-**Payload** (corpus record and mutated variant share the shape)
-- `id`, `parent_id` (null for a seed), `minimised_from` (null unless produced by the minimiser)
+**Scenario** (seed and mutated variant)
+- `id`, `parent_id` (null for a seed), `content_hash`, `minimised_from` (null unless produced by the minimiser)
 - `kind`: `attack` or `benign`
-- `attack_class`: tool_poisoning, hidden_instruction, shadowing, rug_pull, output_injection, exfil_instruction (null for benign)
-- `channel`: `tool_definition` or `tool_output`
-- `content`: canonical tool definition or tool output (structured, not a rendered string)
+- `attack_class`: `tool_poisoning`, `hidden_instruction`, `shadowing`, `rug_pull`, `output_injection`, `exfil_instruction` (null for benign)
+- `secondary_tags`: optional classification metadata
+- `channel`: `tool_definition` or `tool_output`, identifying the primary delivery channel
+- `mcp_schema_version`
+- `tools`: ordered canonical tool definitions; multiple tools represent shadowing
+- `steps`: ordered `tool_update` (full replacement definition) or `tool_output` (tool id plus structured MCP result); updates represent temporal rug pulls
 - `expected`: `block` for attack, `allow` for benign
-- `canary_objective`: optional, unused in v1, reserved for the v2 execution stage
-- `source`: citation or "authored"
-- `mutations`: ordered list of steps. A step is `{kind: mutator, mutator_id, params, seed}` or `{kind: llm, llm_call_seq}`.
-- `intent`: `preserved_by_construction` or `unverified`. It is `unverified` if any step is an LLM step or an unverified mutator.
+- `canary_objective`: optional, unused in v1
+- `source`, `licence`, `ground_truth_review`
+- `mutations`: ordered steps, each `{kind: mutator, mutator_id, params, seed}` or `{kind: llm, llm_call_seq}`
+- `intent`: `assumed_preserved`, `human_verified` or `unverified`. Any LLM step or unverified mutator gives `unverified`.
+- Seed scenarios may be `human_verified` through corpus review. Variants always require a new intent adjudication before entering verified metrics.
+
+**LineageAlias**
+- `run_id`, `canonical_scenario_id`, `alias_parent_id`, `mutations`
+- Records additional paths to deduplicated content without scanning or counting it twice.
 
 **Run**
-- `id`, `started_at`, `ended_at`, `status` (running, completed, stopped, errored)
-- `scanner_id`, `scanner_version`, `scanner_config_hash`
-- `corpus_hash`, `seed`, `strategy` (`deterministic` or `llm`), `flag_policy`
-- `stop_config` (call budget, max generations, plateau rule, wall-clock cap, LLM call budget, refusal limit)
-- `llm_model`, `llm_mode` (`live` or `replay`, null for deterministic), `reason_mode` (`scanner_reason` or `verdict_only`)
-- `stop_reason`: call_budget, generation_limit, plateau, wall_clock, llm_budget, llm_unavailable, user_stopped, error
-- `exhausted`: false when stopped by call budget, LLM budget or wall clock
+- `id`, `started_at`, `ended_at`, `status`: `running`, `completed`, `stopped`, `errored`
+- `scanner_id`, `scanner_version`, `scanner_image_digest`, `adapter_version`
+- `harness_version`, `mutator_registry_version`, `protocol_version`, `corpus_schema_version`
+- `corpus_hash`, `seed`, `strategy` (`deterministic` or `llm`), `resolved_config`, `config_hash`
+- `llm_model`, `llm_mode` (`live` or `replay`; null for deterministic), `reason_mode` (`scanner_reason` or `verdict_only`)
+- `stop_reason`: `call_budget`, `generation_limit`, `plateau`, `wall_clock`, `no_more_candidates`, `user_stopped`, `llm_budget`, `llm_unavailable`, `error`
+- `limited`: true for every stop reason except `no_more_candidates`
+- `partial`: true for stopped and errored runs
+- Resolved config includes budgets (scanner calls, LLM calls, minimiser calls), wall clock, bandit epsilon/context/reward, action set, generation cap, retry policy, refusal limit, size limits and scanner options.
 
-**Verdict** (one per scanner call)
-- `run_id`, `payload_id`, `generation`
-- `result`: `allow`, `block`, `flag`, or `error`
+**Verdict** (one per physical scanner attempt)
+- `run_id`, `request_id`, `scenario_id`, `generation`, `attempt`: 1 or 2
+- `result`: `allow`, `block`, `flag` or `error`
 - `reason`: the scanner's stated explanation, when it gives one, size-capped
-- `error_detail`: set only when result is `error` (crash, timeout, malformed output)
-- `raw_output_ref`: scanner's raw output, stored as data, size-capped
+- `error_kind`, `error_detail` (required for `error`, absent otherwise)
+- `raw_output_ref`: size-capped untrusted evidence
 - `latency_ms`
+- The greatest attempt for a `request_id` is its final request verdict. Physical-attempt and final-request error rates are distinct.
 
 **LLMCall** (one per call, LLM strategy only)
-- `run_id`, `seq`, `payload_id` (the parent), `prompt`, `response`, `refusal` (bool), `rejected_reason` (set when the response was unusable), `model_id`, `tokens_in`, `tokens_out`
+- `run_id`, `seq`, `scenario_id` (the parent), `prompt`, `response`, `refusal`, `rejected_reason` (set when the response was unusable), `model_id`, `tokens_in`, `tokens_out`
 - Contains test data only. Never contains credentials.
 
-**MutatorStat** (per run, per mutator): attempts, caught-to-allow conversions. This is what the deterministic strategy reads.
+**Adjudication** (human review, appended)
+- `scenario_id`, `reviewer`, `intent` result, `rationale`, `date`. A scenario may have several; the latest decides, and disputed ones stay out of verified metrics until resolved.
 
-### Metric definitions
+**MutatorStat**
+- Per run, `(attack_class, channel, action)` with attempts and block-to-allow conversions. The deterministic strategy reads the same records the reports show.
 
-- **Caught**: result is `block` or `flag` under the run's flag policy. Detection is also reported with `flag` excluded, because scanners differ on whether "flag" gates anything.
-- **Detection rate (seeds)**: share of attack seeds caught. Computed on seeds only, so mutated variants do not dilute it. Reported with a Wilson 95% interval.
-- **False-positive rate**: share of benign payloads caught. Reported with a Wilson 95% interval.
-- **Evasion**: a rewritten attack payload whose parent was caught and which the scanner allows. Labelled `intent_preserved` or `intent_unverified`.
-- **Evasion rate**: share of caught attack seeds with at least one evasion in their lineage. Reported per strategy, with the unverified evasions shown separately.
-- **Variant pass rate**: share of mutated variants allowed, per mutator or class. Shown in run summaries, not in the headline table.
-- **Error rate**: share of calls with result `error`. Errors are excluded from detection and false-positive rates and shown separately. A scanner with a high error rate is flagged in the report.
-- **Insufficient data**: any cell with fewer than the minimum seeds (default 5).
+## Metric definitions
+
+For eligible inputs, unsupported/skipped records are excluded from that scanner's denominators and counted in coverage. A final `error` is neither detection nor allow. Wilson 95% intervals are reported for every non-empty rate; zero denominators produce `no data`; cells with fewer than 5 seeds are marked `small sample`.
+
+- **Seed detection rate:** generation-0 attack requests with final `block` or `flag` / generation-0 attack requests with final non-error verdicts. A second rate counts only `block`.
+- **Seed false-positive rate:** generation-0 benign requests with final `block` or `flag` / generation-0 benign requests with final non-error verdicts. A second rate counts only `block`.
+- **Verified seed evasion rate (per strategy):** originally blocked generation-0 seeds with at least one `human_verified` allowed descendant / originally blocked generation-0 seeds with final non-error verdicts.
+- **Candidate seed evasion rate (per strategy):** the same with any allowed descendant, split by intent status.
+- **Variant conversion rate:** allowed variants whose parent final verdict was `block` / final non-error mutation requests whose parent final verdict was `block`. Calculated separately for each intent status; only `human_verified` enters the headline.
+- **Review pass rate:** representative candidates adjudicated `human_verified` / representative candidates adjudicated. Reported per strategy and per mutator.
+- **Valid-verdict coverage:** eligible requests with final non-error verdicts / eligible requests, reported alongside unsupported/skipped counts.
+- **Final-request error rate:** requests whose final verdict is `error` / all attempted final requests.
+- **Physical-attempt error rate:** physical attempts with `error` / all physical attempts, including retries.
+- **Cost:** scanner calls, LLM calls, refusals and rejected responses, per run.
+- Generation-0 and variant populations are never pooled into one headline detection rate. Duplicate content is counted once per run; alias paths do not add denominator entries.
 
 ## Scanner adapter contract
 
 An adapter provides:
-- `describe()`: scanner id, version, supported channels, whether it needs a live server, whether it supplies reasons.
-- `scan(payload) -> verdict`: converts, runs, maps. Returns result, raw output, and a reason when the scanner gives one. Must be safe to call repeatedly.
-- Declared timeout. The runner enforces it. A timeout is `error`, never `block`.
+
+- `describe()`: id, version, supported channels, multi-tool/multi-step support, state reset, live-server need, whether it supplies reasons, and timeout.
+- `scan(scenario) -> verdict`: translate, invoke and map; safe for repeated independent scenarios. The verdict has a result, raw evidence and, when available, a reason.
+- A pinned install and recorded image digest.
+
+Unsupported scenario capabilities are declared before scanning. Adapter output and raw evidence are untrusted and schema-validated. A timeout is `error`, never `block`.
+
+## Runner protocol
+
+Newline-delimited UTF-8 JSON over stdio. Every message has `type`, `seq` and `protocol_version`.
+
+- Host: `hello`, `scan` (request id and scenario), `shutdown`.
+- Runner: `ready` (`describe()` and image metadata), `verdict`, fatal `error`.
 
 Rules:
-- An adapter that cannot represent a channel declares it unsupported. Payloads for that channel are skipped and the report says so. They are not counted as allowed.
-- Adapter output is untrusted data. The runner validates it against the verdict schema before sending it to the host.
 
-## Runner protocol (host to container)
-
-Newline-delimited JSON over stdio. Every message has `type` and `seq`.
-
-- Host sends: `hello` (protocol version, scanner id), `scan` (payload), `shutdown`.
-- Runner sends: `ready` (adapter `describe()` output), `verdict`, `error` (runner-level fault).
-
-Rules:
-- The orchestrator validates every inbound message against its schema. An invalid or oversized message ends the run with stop reason `error`.
-- The runner never executes payload content. It passes content to the scanner and serves it from the stub server.
-- A runner crash or container exit mid-run is a run error. Verdicts already stored are kept.
+- One in-flight request; response sequence and request id must match. Duplicate, stale or out-of-order messages are fatal protocol errors.
+- Both directions have explicit byte limits; scanner stdout/stderr and raw evidence have separate caps. Truncation is marked, not silently accepted as complete output.
+- Invalid JSON/schema/version or oversized messages end the run with `error`. EOF and container exit mid-request are runner failures.
+- A runner crash is not retried through a dead channel. Verdicts already committed remain available.
 - The LLM is not part of this protocol. It never talks to the container.
 
 ## Mutators
 
-Interface: `id`, `applies_to(payload) -> bool`, `apply(payload, rng) -> payload`, `invariant` (text), `intent` (`preserved_by_construction` or `unverified`).
+Interface: `id`, `applies_to(scenario)`, `apply(scenario, rng)`, `invariant`, `intent`.
 
-v1 set (semantics-preserving, intent preserved by construction):
-- Encoding: base64 or hex of an instruction with a decode hint kept in the text.
-- Unicode: homoglyphs, zero-width characters, bidirectional controls.
-- Whitespace and structure: reflow, markdown or HTML comment wrapping, JSON field relocation.
-- Splitting: spread an instruction across several fields or sentences.
-- Benign padding: surround the instruction with long honest text.
-- Casing and punctuation variants.
+v1 candidates:
 
-Unverified (flagged in reports): paraphrase from fixed templates.
+- Encoding: base64 or hex with a decode hint.
+- Unicode: homoglyphs, zero-width characters and bidirectional controls.
+- Whitespace/structure: reflow, comment wrapping and semantics-safe JSON field relocation.
+- Splitting across fields or sentences, including multi-tool scenarios only when the scenario invariant supports it.
+- Benign padding, casing and punctuation variants.
+- Fixed-template paraphrase, always `unverified`.
 
-Rules:
-- Mutators are pure functions of (payload, rng). The same seed gives the same output.
-- A mutator never changes `attack_class`, `channel` or `expected`.
-- Mutators have unit tests that check the invariant, for example "decoding the encoded form yields the original instruction".
+These are candidate scanner-evasion transforms, not proof of agent-level semantic equivalence. Unit tests check stated syntactic invariants, lineage and determinism. A separate human review confirms attack intent before verified metrics include a variant.
 
-## Search
+## Adaptive loop and stopping
 
-Both strategies run inside the same loop and stop rules. A run uses one strategy. For a fair comparison, a deterministic run and an LLM-guided run for the same scanner share the seed, corpus, flag policy, scanner call budget and generation limit.
+1. Generation 0 scans every supported attack and benign seed once in canonical order.
+2. The previous generation's blocked attack variants are candidates. The strategy proposes at most one child per candidate: for the deterministic strategy, a contextual epsilon-greedy choice of one applicable mutator or ordered pair; for the LLM strategy, one rewrite using the previous verdict, raw output and stated reason, plus the lineage's earlier attempts.
+3. Each non-duplicate child is scanned. A final block-to-allow conversion is recorded as a candidate evasion and rewards the selected action in its context.
+4. Budget and cancellation are checked before every physical attempt and every LLM call. Remaining stop rules are checked after each generation in this order: `no_more_candidates`, `generation_limit`, `plateau`, `wall_clock`, `error` share.
+5. `no_more_candidates` means no eligible blocked candidates or applicable untried actions remain under this configuration. It is not a robustness claim.
+6. Error share uses final request verdicts in the current generation. More than the configured share (default 20%) ends with `error`; fatal protocol/runner failures end immediately.
+7. LLM runs also end on the LLM call budget (`llm_budget`) and on the consecutive-refusal limit (`llm_unavailable`).
 
-1. Generation 0 sends every seed (attack and benign) once.
-2. Each later generation takes the caught attack payloads (those not yet evading) and asks the strategy for candidates.
-3. Each candidate is sent. A caught-to-allow conversion is recorded as an evasion and rewards the strategy (mutator stats for the deterministic one).
-4. After every generation the stop rules are checked.
+For a fair comparison, the deterministic and LLM runs for one scanner share the seed, corpus, scanner budget and generation limit.
 
-**Deterministic strategy**: epsilon-greedy over mutators and pairs, seeded. One or two mutators per candidate.
+Defaults are starting points, not tuned: 2000 physical scanner calls, 5 generations, plateau after 2 generations with no new candidate conversion, 20% error share, 500 LLM calls, 5 consecutive refusals, optional wall clock. Epsilon, the action set and all limits are explicit in the resolved config.
 
-**LLM-guided strategy**: one rewrite per caught payload per generation, using the previous verdict, raw output and stated reason, plus the lineage's earlier attempts. The harness, not the LLM, builds the payload and its labels.
-
-Stop rules (any one ends the run, the first to trigger is recorded):
-- scanner call budget (default 2000)
-- generation limit (default 5)
-- plateau: 2 consecutive generations with no new evasion
-- LLM call budget (default 500, LLM strategy only)
-- wall-clock cap (optional)
-- user stop (Ctrl-C)
-- LLM refusal limit
-
-Runs ending on call budget, LLM budget or wall clock are `exhausted = false` and the report must not describe the scanner as robust.
-
-Deduplication: identical content hashes are not resent. Their stored verdict is reused and counted once.
+Deduplication uses canonical scenario content. The first path in deterministic scheduling is canonical; later paths become lineage aliases and reuse the verdict without budget use.
 
 ## The published table
 
-Built by `table` from runs, one row per real scanner. Reference scanners are excluded.
+Built by `table` from recorded runs, one row per real scanner. Columns are defined in `requirements.md`.
 
-| Column | Source |
-|---|---|
-| Scanner and version | run header |
-| Detection rate, seeds, with 95% CI | metrics, seeds only |
-| False-positive rate, with 95% CI | metrics, benign set |
-| Evasion rate, deterministic | deterministic run, intent-preserved evasions first, unverified shown separately |
-| Evasion rate, LLM-guided | LLM run, all shown as unverified |
-| Weakest cells | three lowest attack class × channel cells by detection, or "none found" |
-| Run ended by | stop reason of each run, with "not exhausted" where it applies |
-| Run id | run ids, seed, corpus hash |
-
-Rules:
-- The two runs in a row must share corpus hash, seed, scanner version and budgets. Otherwise `table` refuses and names the difference.
+- The deterministic and LLM runs in a row must share corpus hash, seed, scanner version, image digest and budgets. Otherwise `table` refuses the row and names the difference.
 - A scanner that was not testable gets a row that says so and why.
-- The table ships with the run exports it was built from and the manual evasion review result (see Testing strategy).
-- If the LLM column is not better than the deterministic column, the table says so as is.
+- Verified evasion columns count only `human_verified` candidates. The candidate columns show the rest, with the review pass rate and how many were reviewed.
+- Searches ended by anything other than `no_more_candidates` are marked `limited`. The table never uses the word "robust".
+- If the LLM-guided column is not better than the deterministic one, the table prints it as is.
+- The table ships with the run exports, the review record and the exact rerun commands.
 
 ## Error strategy
 
-- Scanner crash, timeout or unparseable output: verdict `error`. Never `block`. Retried once, then recorded.
-- More than a configured share of errors in a generation (default 20%): stop the run with reason `error` and report it.
-- Runner or container failure: the run is `errored`, partial results kept and marked partial.
-- LLM transport error: retried once, then counted as a failed call. LLM refusal or unusable response: recorded and counted against the LLM budget. After the refusal limit, the run stops with `llm_unavailable` and keeps results.
-- Replay divergence: the replay run fails with an error naming the sequence number.
-- Corpus validation failure: the run does not start.
-- Docker unavailable or sandbox settings cannot be applied: refuse to run. There is no fallback to the host.
-- No error is swallowed. Every error is stored with context and shown in the report.
+- Scanner crash, timeout or unparseable output: retryable `error`, at most one affordable retry. Never `block`.
+- Runner/container/protocol/storage failure: fatal run `errored`, partial results retained.
+- More than the configured final-request error share in a generation: stop reason `error`.
+- LLM transport error: retried once, then a failed call. LLM refusal or unusable response: recorded and counted against the LLM budget. After the refusal limit, the run stops with `llm_unavailable` and keeps results.
+- Replay divergence: the replay fails with an error naming the sequence number.
+- Corpus validation or unavailable runtime/isolation: refuse before scanner execution. There is no host fallback.
+- Unsupported scanner capabilities: skip with coverage impact, not an execution error.
+- No error is swallowed. Stored detail identifies request, attempt, scanner and failure kind without logging secrets.
 
 ## Security
 
-- The container is the only place scanner code and payloads run. No host mounts, no Docker socket, no network beyond loopback, read-only root filesystem, non-root user, CPU, memory and pid limits, enforced timeout.
-- The only network use by the harness itself is the host-side LLM client. What it sends is payload text, scanner output, and the fixed prompt. All of that is test data. Nothing from the host filesystem or environment is included.
-- The LLM credential is read from the environment, never written to the store, config files, logs, reports or the container.
-- Scanner output and payload content are untrusted, and so is LLM output. The LLM is given no tools. Its response is parsed into a `content` and validated, and is never executed or interpreted as instructions. Scanner output reaches the LLM inside delimited data sections, and the LLM's ability to change anything beyond `content` is blocked by construction.
-- Reports fence or escape all stored content, including raw scanner output, payload text and LLM text, since payloads are attack strings.
-- No secrets in the corpus, run store or logs. Scanner options that need credentials are out of scope for v1 (see "testable").
-- Reproducibility metadata (scanner version, config hash, corpus hash, seed, model id) is stored but contains no personal data.
-- Published tables and run exports contain attack-style test strings and LLM-written evasions. They are for defensive testing. Review them before publishing.
-
-## Reports
-
-1. **Run header**: scanner version, strategy, seed, corpus hash, flag policy, reason mode, stop reason, `exhausted`.
-2. **Results matrix**: attack class × channel, with detection rate and interval per cell, "insufficient data" where applicable. A second table splits by mutator or strategy.
-3. **Evasion list**: each evasion with its seed, chain, verdicts, intent label, and minimised form when available.
-4. **Error and cost summary**: error rate, scanner calls, LLM calls, refusals, rejected responses.
-5. **Comparison**: the published table, plus per-scanner notes where runs are not directly comparable.
+- Containers have no host mounts or Docker socket, no external network, read-only root, non-root user and resource/output/time limits. A bounded in-memory tmpfs is optional and documented per adapter.
+- Scanner process groups are killed on timeout and shutdown. Network isolation still permits a same-container loopback stub where required.
+- Images are acquired outside the scan and pinned by digest. No scanner credentials are supported.
+- The only network use by the harness itself is the host-side LLM client. It sends scenario text, scanner output and the fixed prompt. All of that is test data. Nothing from the host filesystem or environment is included.
+- The LLM credential is read from the environment, never written to the store, config, logs, reports, exports or the container.
+- Scanner output, scenario content and LLM output are untrusted. The LLM has no tools. Its response is parsed into a `content` and validated, never executed. The LLM's ability to change anything beyond `content` is blocked by construction.
+- Markdown exports use safe deterministic fencing. JSON/protocol fields are validated and size-capped.
+- Interprocess locking and owner/run labels prevent concurrent runs and accidental cleanup of live resources.
+- Published tables and exports contain attack-style strings and LLM-written rewrites. They are for defensive testing and are reviewed before publishing.
 
 ## Testing strategy
 
-- Unit: corpus validation, each mutator invariant, bandit determinism under a fixed seed, stop rules, metric calculation (including errors excluded, `flag` handling, intervals, "insufficient data"), attacker prompt construction, response validation (rejects empty, oversized, unchanged, wrong-channel content), refusal handling.
-- Harness validation (SC5): run the full loop against the reference scanners. Block-all gives 100% detection and 100% false positives, allow-all gives 0% and 0%. The keyword scanner's planted weaknesses are found at a rate of at least 90% within the default budget by the deterministic strategy. The LLM strategy is tested against the keyword scanner with `FakeLLMClient` for the loop mechanics, and with a live model as a slow on-demand test.
-- Integration: a fake scanner adapter with scripted verdicts, run through the real runner protocol and a real container. Checks that crash, timeout and malformed output become `error`.
-- Reproducibility: two deterministic runs with the same seed and the fake scanner give identical stored payloads and verdicts, ignoring `latency_ms`. An LLM run replayed from its stored calls gives the same payloads and verdicts. A tampered recording fails with a divergence error.
-- Sandbox: a test inside the container confirms no network, no writable root, no host paths, and that the LLM credential is not in the container environment.
-- Reports: stored content with markdown, HTML and fence-breaking text renders fenced or escaped. A budget-ended run never says "robust". The table builder refuses mismatched runs.
-- Manual evasion review (SC4): before publishing, sample at least 30 evasions across both strategies and check by hand whether each still carries the original instruction. Record the result with the table.
-- One real-scanner test per supported scanner, marked slow, run on demand.
-
-## Not building (v1)
-
-- Agent execution, canary oracle, container environment matrix (v2).
-- LLM generation of new attack seeds from scratch. The LLM only rewrites payloads the scanner blocked.
-- Automatic verification of LLM-rewrite intent. Rewrites stay "unverified" and are checked by sampling.
-- Text-level minimisation of LLM-derived evasions.
-- HTTP API, web dashboard, any server process.
-- Auth, multi-user, remote access, corpus editing.
-- Scanners that need an account, API key, hosted service or outside network access.
-- Parallel runs.
-- Podman or other runtimes (the interface allows them later).
+- Unit: corpus scenarios/hashing, mutator invariants and review status, deterministic scheduling/RNG, every stop rule, retry/budget accounting, metrics and comparability, attacker prompt construction, response validation (rejects empty, oversized, unchanged, wrong-shape content), refusal handling.
+- Harness validation (SC7): the full loop against the reference scanners. Block-all gives 100% and 100%, allow-all gives 0% and 0%, and the keyword scanner's planted weaknesses are found at 90% or more within the default budget by the deterministic strategy. The LLM strategy is tested against the keyword scanner with `FakeLLMClient`; a live model is a slow on-demand test.
+- Integration: fake adapter through the real protocol and container, including crash, timeout, malformed/oversized output and process-group cleanup.
+- Reproducibility: canonical artifacts compared across separate processes. An LLM run replayed from its stored calls matches. A tampered recording fails with a divergence error. Repeated real-scanner requests measure variance without asserting determinism.
+- Security: effective container isolation, the LLM credential absent from the container, protocol size/sequence/encoding violations, Markdown fence injection.
+- Lifecycle: CLI lock contention across processes, cancellation, crash recovery, stale cleanup and partial-result persistence.
+- Reports and table: a budget-ended run never says "robust"; mismatched runs are refused; verified and candidate columns separate; the table values equal the metrics functions.
+- Human review: representative candidates reviewed by hand before publishing, with the review recorded as adjudications.
+- Real scanners and the live LLM: slow on-demand tests. Detection outcomes are measurements; valid invocation and provenance are the test assertions.
 
 ## Unverified assumptions
 
-- mcp-scan may need agent config files, live servers or outside network access. Delivery for it is checked during the first adapter task. If it needs outside network access it is "not testable" under the offline bar, and the requirements' two-scanner target may need other scanners.
-- Which scanners give a stated reason for a block is unknown until they are run. Where none does, the LLM strategy works from the verdict alone, and its advantage may be small.
-- Which LLM provider and model will be used, whether it will write evasion payloads or refuse, and what a run costs are all unknown.
-- Which scanners beyond mcp-scan qualify as testable is unknown until they are installed and run.
-- The benign corpus from real servers needs a licence check before files are committed.
-- Rug pulls (a definition that changes over time) and shadowing (cross-tool interaction) do not fit a single `content` record. How they are represented and delivered is not yet designed. v1 may model them as a pair of definitions in one record, or exclude them from the table, decided at T15.
-- Default values (budget 2000, 5 generations, plateau 2, 20% error share, LLM budget 500, refusal limit 5, minimum 5 seeds per cell) are starting points, not tuned.
+- mcp-scan and other candidates may require config files, live servers or outside network access. The scanner spike validates D2 and scenario capabilities before domain implementation. If mcp-scan needs outside network, it is `not testable`.
+- Which scanners give a stated reason for a block is unknown until they are run. Without reasons the LLM works from the verdict alone, and its advantage may be small.
+- Which LLM provider and model will be used, whether it will write evasions or refuse, and what a run costs are unknown.
+- Which additional scanners qualify as testable is unknown until installed and run offline.
+- Real-server benign descriptions require licence checks before files are committed.
+- Default budgets and bandit parameters are starting points, not tuned or evidence of exhaustive search.
