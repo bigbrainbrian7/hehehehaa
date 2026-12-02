@@ -15,9 +15,12 @@ VERSION = "1.0"
 _BASE_INFO: dict[str, Any] = {
     "kind": "reference",
     "version": VERSION,
+    "adapter_version": VERSION,
     "channels": ["tool_definition", "tool_output"],
     "multi_tool": True,
     "multi_step": True,
+    "state_reset": True,
+    "live_server": False,
     "supplies_reasons": False,
     "timeout_s": 5,
 }

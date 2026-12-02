@@ -52,6 +52,8 @@ class RunRequest:
     pair_probability: float = 0.2
     llm_call_budget: int = 500
     llm_refusal_limit: int = 5
+    runtime: str | None = None
+    image: str | None = None
 
     def knobs(self) -> dict[str, Any]:
         return {
@@ -179,10 +181,24 @@ def run(
     elif request.strategy == "llm" and llm_client is None:
         raise LLMUnavailableError("the llm strategy needs an LLM client (--llm) or a run to replay (--replay)")
 
+    sandbox_runtime: Any = None
+    if request.runtime is not None:
+        from mcpeval.sandbox import CliRuntime
+
+        sandbox_runtime = CliRuntime.detect(request.runtime)
+        if sandbox_runtime is None:
+            raise ValidationFailure(f"container runtime {request.runtime!r} is not available")
+        if not request.image:
+            raise ValidationFailure("--image is required when --runtime is set")
+        if not sandbox_runtime.has_image(request.image):
+            raise ValidationFailure(f"runner image {request.image!r} is not available locally")
+
     lock = acquire_run_lock(lock_path) if lock_path is not None else contextlib.nullcontext()
     with lock:
         store.recover_orphans(owner_alive=_pid_alive)
-        return _run_locked(request, store, loaded, adapter, cancel, llm_client, replay_source, original)
+        return _run_locked(
+            request, store, loaded, adapter, cancel, llm_client, replay_source, original, sandbox_runtime
+        )
 
 
 def _run_locked(
@@ -194,9 +210,17 @@ def _run_locked(
     llm_client: Any,
     replay_source: list[Any] | None,
     original: dict[str, Any] | None,
+    sandbox_runtime: Any = None,
 ) -> RunResult:
+    from mcpeval.sandbox import SandboxUnavailableError
+
     info = adapter.describe()
-    client = InProcessScannerClient(adapter)
+    image_digest = info.get("image_digest")
+    if sandbox_runtime is not None:
+        try:
+            image_digest = sandbox_runtime.image_digest(request.image or "")
+        except SandboxUnavailableError as exc:
+            raise ValidationFailure(str(exc)) from exc
     reason_mode = "scanner_reason" if info.get("supplies_reasons") else "verdict_only"
     knobs = request.knobs()
     llm_model: str | None = None
@@ -214,7 +238,7 @@ def _run_locked(
     header = {
         "scanner_id": request.scanner_id,
         "scanner_version": info.get("version"),
-        "scanner_image_digest": info.get("image_digest"),
+        "scanner_image_digest": image_digest,
         "adapter_version": info.get("adapter_version", info.get("version")),
         "capabilities": {k: info.get(k) for k in ("channels", "multi_tool", "multi_step")},
         "strategy": request.strategy,
@@ -233,7 +257,40 @@ def _run_locked(
         "owner": f"pid:{os.getpid()}",
     }
     run_id = store.create_run(header)
-    store.record_handshake(run_id, scanner_version=info.get("version"), scanner_image_digest=info.get("image_digest"), reason_mode=reason_mode)
+
+    client: Any
+    if sandbox_runtime is not None:
+        from mcpeval.clients import SandboxedScannerClient
+
+        client = SandboxedScannerClient(
+            sandbox_runtime,
+            request.image or "",
+            request.scanner_id,
+            run_id=run_id,
+            owner=f"pid:{os.getpid()}",
+        )
+        try:
+            client.start()
+        except Exception as exc:  # noqa: BLE001 - startup/isolation failure is a run error, never a host fallback
+            detail = f"{type(exc).__name__}: {exc}"
+            store.finalize_run(run_id, status="errored", stop_reason="error", error_detail=detail)
+            return RunResult(run_id=run_id, status="errored", stop_reason="error", limited=True)
+        ready_info = client.info or info
+        reason_mode = client.reason_mode or reason_mode
+        store.record_handshake(
+            run_id,
+            scanner_version=ready_info.get("version"),
+            scanner_image_digest=client.image_digest or image_digest,
+            reason_mode=reason_mode,
+        )
+    else:
+        client = InProcessScannerClient(adapter)
+        store.record_handshake(
+            run_id,
+            scanner_version=info.get("version"),
+            scanner_image_digest=info.get("image_digest"),
+            reason_mode=reason_mode,
+        )
 
     strategy: Strategy
     llm_strategy: Any = None
@@ -264,6 +321,8 @@ def _run_locked(
     except Exception as exc:  # noqa: BLE001 - any failure ends the run as errored, keeping what was stored
         stop_reason, error_detail = "error", f"{type(exc).__name__}: {exc}"
     finally:
+        if sandbox_runtime is not None:
+            client.close()
         if llm_strategy is not None:
             for call in llm_strategy.calls:
                 store.add_llm_call(dataclasses.replace(call, run_id=run_id))

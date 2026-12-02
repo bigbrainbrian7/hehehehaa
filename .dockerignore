@@ -1,0 +1,11 @@
+.git
+.venv
+.omp
+.role-fleet
+__pycache__
+*.pyc
+*.db
+*.db-*
+corpus
+docs
+tests
