@@ -72,7 +72,9 @@ def wilson(num: int, den: int, z: float = Z_95) -> tuple[float, float]:
     denom = 1 + z * z / den
     centre = (p + z * z / (2 * den)) / denom
     half = z * math.sqrt(p * (1 - p) / den + z * z / (4 * den * den)) / denom
-    return max(0.0, centre - half), min(1.0, centre + half)
+    low, high = max(0.0, centre - half), min(1.0, centre + half)
+    # The closed form leaves round-off at the boundaries; 0/den and den/den are exact.
+    return (0.0 if num == 0 else low), (1.0 if num == den else high)
 
 
 def rate(num: int, den: int, small_sample: bool = False) -> RateOrNoData:

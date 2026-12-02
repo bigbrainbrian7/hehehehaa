@@ -4,9 +4,9 @@ import re
 import unicodedata
 
 import pytest
-from mcpeval.mutators import NOT_APPLICABLE, REGISTRY, derive_rng
 
 from mcpeval.model import Scenario
+from mcpeval.mutators import NOT_APPLICABLE, REGISTRY, derive_rng
 from tests import factories as f
 from tests.helpers import run_python
 

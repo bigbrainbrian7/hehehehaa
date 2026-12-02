@@ -1,3 +1,11 @@
+## Resolution (2026-12-01)
+
+`src/mcpeval/mutators.py` was written by hand against `tests/unit/test_mutators.py` and the
+`tests/README.md` contract. The twelve mutators, `NOT_APPLICABLE`, and `derive_rng` now exist; the
+mutation chain records the carrier path so composed mutators keep editing the field that holds the
+attack. `uv run pytest` passes all 628 tests, including the acceptance pass recorded in
+`docs/phase-1-acceptance.md`. The note below is kept as the record of the original interruption.
+
 # Safety filter block on T7 (mutators)
 
 Recorded 2026-12-01.

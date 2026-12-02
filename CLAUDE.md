@@ -17,7 +17,7 @@ Agents should run these, not guess.
 install:   uv sync
 dev:       uv run mcpeval --help
 test:      uv run pytest   # single test: uv run pytest tests/unit/test_model.py::test_name
-lint:      uv run ruff check .
+lint:      uv run --no-project ruff check .  # uses the devShell ruff; the PyPI wheel needs nix-ld
 typecheck: uv run mypy
 build:     uv build
 ```

@@ -36,50 +36,50 @@ Tasks marked **Ask first** touch a CLAUDE.md approval item (dependencies, toolin
 
 Goal: the whole pipeline runs end to end against reference scanners, from a CLI, with a run report. See `phase-1.md`.
 
-- [ ] **T3. Scenario data model, adjudication and protocol schemas**
+- [x] **T3. Scenario data model, adjudication and protocol schemas**
   - Implement Scenario, multi-tool definitions, ordered updates/outputs, LineageAlias, Run, Verdict (with reason), LLMCall, Adjudication, MutatorStat, ground-truth review and protocol messages.
   - Include schema versions, resolved config, strategy, image/adapter provenance, physical attempt numbers and all nine stop reasons.
   - Tests: `tests/unit/test_model.py`.
 
-- [ ] **T4. Run store (SQLite)**
+- [x] **T4. Run store (SQLite)**
   - Versioned schema, transactions, append-only scenario/lineage/verdict/LLM call/adjudication/stat records, one-time handshake fields and finalization.
   - Persist physical attempts and final-request queries, aliases and human adjudication without counting duplicate content twice. Orphan recovery.
   - Tests: `tests/unit/test_store.py`.
 
-- [ ] **T5. Metrics and comparison validity**
+- [x] **T5. Metrics and comparison validity**
   - Seed detection/false-positive with and without `flag`, verified and candidate seed evasion, variant conversion by intent, final-request and physical-attempt errors, coverage, unsupported counts and Wilson intervals with `no data` and `small sample`. Corpus/config/capability comparability checks.
   - Tests: `tests/unit/test_metrics.py`.
 
-- [ ] **T6. Corpus loader and canonical hashing**
+- [x] **T6. Corpus loader and canonical hashing**
   - Safe YAML loading, all-error reporting, scenario validation, canonical corpus hashes, configured corpus roots.
   - Tests: `tests/unit/test_corpus.py`.
 
-- [ ] **T7. Mutators and intent-review workflow**
+- [x] **T7. Mutators and intent-review workflow**
   - Registry (twelve mutators), `verify` invariant checks, derived RNG streams. Paraphrase is `unverified`; syntactic success alone is `assumed_preserved`, never `human_verified`.
   - Tests: `tests/unit/test_mutators.py`.
 
-- [ ] **T8. Adaptive loop and deterministic strategy**
+- [x] **T8. Adaptive loop and deterministic strategy**
   - `Strategy` interface, generation 0, previous-generation blocked candidates, contextual epsilon-greedy actions, deterministic ordering, alias dedup, all stop rules and cancellation. Charge every physical attempt and pass retry affordability to the client.
   - Tests: `tests/unit/test_loop.py`, `tests/unit/test_deterministic_strategy.py`.
 
-- [ ] **T9. LLM client and LLM-guided strategy** (Ask first: LLM provider SDK, provider and model choice, cost cap)
+- [x] **T9. LLM client and LLM-guided strategy** (Ask first: LLM provider SDK, provider and model choice, cost cap)
   - `LLMClient` interface with live, replay and fake implementations. Attacker prompt template. `LLMStrategy` builds scenarios itself from the parent and a rewritten content.
   - Phase 1 needs only the fake and replay clients plus the live client's configuration handling (credential from the environment, redaction). The provider SDK and a live call are optional and need approval.
   - Tests: `tests/unit/test_llm.py`.
 
-- [ ] **T10. In-process scanner client and reference scanners**
+- [x] **T10. In-process scanner client and reference scanners**
   - `FakeScannerClient`, `InProcessScannerClient` (retry once when allowed; adapter exceptions become `error`; `FatalScannerError` propagates), adapter registry, and the reference adapters block-all, allow-all and keyword with documented planted weaknesses.
   - Tests: `tests/unit/test_reference_scanners.py`.
 
-- [ ] **T11. Starter corpus**
+- [x] **T11. Starter corpus**
   - About 10-15 attack and 10-15 benign scenarios in `corpus/starter/`, covering all six classes, both channels, a multi-tool shadowing case and a temporal rug pull. Each has a source and licence, attacks carry a recorded ground-truth review, and benign includes long honest instruction-style text and near-miss formatting. Every cell will be `small sample`; this corpus tests plumbing, not scanner quality.
   - Tests: `tests/unit/test_starter_corpus.py`.
 
-- [ ] **T12. Minimal orchestrator, report and CLI**
+- [x] **T12. Minimal orchestrator, report and CLI**
   - `orchestrator.run` (validation before any run row, interprocess lock, handshake, cancellation, errored finalization, replay), `artifact.canonical`, `reports.run_summary`, and the CLI commands `run`, `report` (with `--artifact`) and `list-scanners` with the exit codes in `tests/README.md`. The built-in `--llm fake` attacker is deterministic.
   - Tests: `tests/integration/test_orchestrator.py`, `test_report.py`, `test_cli.py`.
 
-- [ ] **T13. Phase 1 acceptance pass**
+- [x] **T13. Phase 1 acceptance pass**
   - Run the whole suite and the gates. Record commands, outputs and run ids in `docs/phase-1-acceptance.md`, including the known-answer results and the planted-weakness hit rate on seeds 1-3. Anything unmet or unverified is stated.
   - Tests: `tests/acceptance/`, `tests/meta/test_stop_reason_coverage.py`.
   - Done when: every Phase 1 acceptance check in `phase-1.md` passes and is recorded.

@@ -60,6 +60,7 @@ class DeterministicStrategy:
         self.mutator_credit: dict[tuple[str | None, str, str], Stats] = {}
         self._tried: dict[str, set[tuple[str, ...]]] = {}
         self._pending: dict[str, tuple[tuple[str | None, str], tuple[str, ...]]] = {}
+        self._attempts: dict[str, int] = {}
 
     def _value(self, context: tuple[str | None, str], mutator_id: str) -> float:
         stats = self.mutator_credit.get((context[0], context[1], mutator_id))
@@ -73,7 +74,8 @@ class DeterministicStrategy:
             return order
         # Highest estimated value first; random tie-break that is stable for a given seed.
         keys = {m: rng.random() for m in pool}
-        return sorted(pool, key=lambda m: (-self._value(context, m), keys[m]))
+        # Untried actions tie at the optimistic value; spread them before repeating one.
+        return sorted(pool, key=lambda m: (-self._value(context, m), self._attempts.get(m, 0), keys[m]))
 
     def _actions(self, parent: Scenario, rng: Any) -> list[tuple[str, ...]]:
         context = (parent.attack_class, parent.channel)
@@ -131,6 +133,7 @@ class DeterministicStrategy:
             return
         (attack_class, channel), action = pending
         for mutator_id in set(action):
+            self._attempts[mutator_id] = self._attempts.get(mutator_id, 0) + 1
             stats = self.mutator_credit.setdefault((attack_class, channel, mutator_id), Stats())
             stats.attempts += 1
             stats.conversions += result == "allow"

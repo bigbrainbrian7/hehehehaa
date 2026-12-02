@@ -21,7 +21,7 @@ A command-line tool, with no Docker and no network:
 python -m mcpeval list-scanners
 python -m mcpeval run --store runs.db --corpus corpus/starter --scanner reference-keyword --strategy deterministic --seed 1
 python -m mcpeval run --store runs.db --corpus corpus/starter --scanner reference-keyword --strategy llm --llm fake --seed 1
-python -m mcpeval run --store runs.db --corpus corpus/starter --scanner reference-keyword --strategy llm --replay <run id>
+python -m mcpeval run --store runs.db --corpus corpus/starter --scanner reference-keyword --strategy llm --seed 1 --replay <run id>
 python -m mcpeval report --store runs.db <run id> [--artifact]
 ```
 
