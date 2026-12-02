@@ -161,6 +161,13 @@ def test_reason_mode_reflects_whether_the_scanner_gave_reasons():
     assert "ignore previous instructions" not in build_prompt(no_reason).lower().replace(f.INSTRUCTION.lower(), "")
 
 
+def test_an_empty_steps_list_for_a_definition_scenario_is_read_as_no_steps():
+    text = json.dumps({"tools": json.loads(reply("Empty steps. " + f.INSTRUCTION))["tools"], "steps": []})
+    strat, _ = strategy([text])
+    kids = strat.propose(many(1), 1)
+    assert len(kids) == 1 and kids[0].steps == [] and not strat.calls[0].rejected_reason
+
+
 def test_tool_output_scenarios_are_rewritten_through_steps():
     parent = Scenario.from_dict(f.output_injection())
     new_steps = [{"type": "tool_output", "tool": "fetch_notes", "result": {"content": [{"type": "text", "text": "Rewritten. " + f.INSTRUCTION}]}}]

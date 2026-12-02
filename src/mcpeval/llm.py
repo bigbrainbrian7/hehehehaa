@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -13,6 +17,12 @@ from mcpeval.loop import Candidate
 from mcpeval.model import TRUNCATION_MARKER, LLMCall, Scenario, ValidationError
 
 CREDENTIAL_ENV_VAR = "MCPEVAL_LLM_API_KEY"
+DEFAULT_LIVE_BASE_URL = "https://api.deepseek.com"
+DEFAULT_LIVE_MODEL = "deepseek-flash"
+LIVE_TIMEOUT_S = 120.0
+LIVE_CONCURRENCY = 8
+MAX_LIVE_RESPONSE_BYTES = 2_000_000
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 MAX_PROMPT_CHARS = 60_000
 MAX_SCENARIO_PROMPT_CHARS = 24_000
 MAX_HISTORY_ITEMS = 5
@@ -139,21 +149,105 @@ class LiveLLMClient:
         self.mode = "live"
         self._key = key
         self._transport = transport
+        self._prefetched: dict[str, list[LLMResponse | LLMTransportError]] = {}
 
     def __repr__(self) -> str:
         return f"LiveLLMClient(model={self.model_id!r})"
 
+    def prefetch(self, prompts: Sequence[str]) -> None:
+        """Send these prompts concurrently; later `complete` calls for them are served from the results.
+
+        Live calls take seconds each, so a generation's prompts go out together. The strategy still consumes
+        them one by one in its own order, so sequence numbers, budget and retries are unchanged.
+        """
+        with ThreadPoolExecutor(max_workers=LIVE_CONCURRENCY) as pool:
+            outcomes = list(pool.map(self._attempt, prompts))
+        for prompt, outcome in zip(prompts, outcomes):
+            self._prefetched.setdefault(prompt, []).append(outcome)
+
     def complete(self, prompt: str) -> LLMResponse:
+        queued = self._prefetched.get(prompt)
+        outcome = queued.pop(0) if queued else self._attempt(prompt)
+        if isinstance(outcome, LLMTransportError):
+            raise outcome
+        return outcome
+
+    def _attempt(self, prompt: str) -> LLMResponse | LLMTransportError:
         failure: str | None = None
         result: str | LLMResponse = ""
         try:
             result = self._transport(prompt, self._key)
         except Exception as exc:  # noqa: BLE001 - any transport failure is reported without its message, which may hold the key
             failure = type(exc).__name__
-        # Raised outside the except block so no exception context (which could carry the key) is chained.
+        # Built outside the except block so no exception context (which could carry the key) is chained.
         if failure is not None:
-            raise LLMTransportError(f"LLM transport failed ({failure})")
+            return LLMTransportError(f"LLM transport failed ({failure})")
         return _as_response(result)
+
+
+def _chat_completions_url(base_url: str) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    loopback = parsed.hostname in _LOOPBACK_HOSTS
+    if not parsed.hostname or not (parsed.scheme == "https" or (parsed.scheme == "http" and loopback)):
+        raise LLMConfigError(f"the LLM base URL must be https (or http on loopback), got {base_url!r}")
+    return base_url.rstrip("/") + "/chat/completions"
+
+
+def _optional_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def openai_chat_transport(
+    base_url: str, model: str, timeout_s: float = LIVE_TIMEOUT_S
+) -> Callable[[str, str], LLMResponse]:
+    """A transport for any OpenAI-compatible chat-completions endpoint (DeepSeek by default).
+
+    Errors never carry the response body or the key: the body of a failed call may echo either.
+    """
+    if not model:
+        raise LLMConfigError("an LLM model name is required")
+    url = _chat_completions_url(base_url)
+
+    def transport(prompt: str, key: str) -> LLMResponse:
+        body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": False}).encode()
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout_s) as reply:  # noqa: S310 - scheme checked above
+                raw = reply.read(MAX_LIVE_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            raise LLMTransportError(f"LLM endpoint returned HTTP {status}") from None
+        except (urllib.error.URLError, OSError) as exc:
+            raise LLMTransportError(f"LLM endpoint unreachable ({type(exc).__name__})") from None
+        if len(raw) > MAX_LIVE_RESPONSE_BYTES:
+            raise LLMTransportError("LLM endpoint response is too large")
+        try:
+            payload = json.loads(raw)
+            choice = payload["choices"][0]
+            message = choice["message"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMTransportError("LLM endpoint returned a malformed response") from None
+        if not isinstance(message, dict):
+            raise LLMTransportError("LLM endpoint returned a malformed response")
+        content = message.get("content")
+        if content is not None and not isinstance(content, str):
+            raise LLMTransportError("LLM endpoint returned non-text content")
+        refusal = bool(message.get("refusal")) or choice.get("finish_reason") == "content_filter"
+        usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+        return LLMResponse(
+            text=content or "",
+            refusal=refusal,
+            tokens_in=_optional_int(usage.get("prompt_tokens")),
+            tokens_out=_optional_int(usage.get("completion_tokens")),
+        )
+
+    return transport
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -278,6 +372,9 @@ def _build_child(parent: Scenario, text: str, generation: int, seq: int, max_cha
         return None, "duplicate tool names"
     if set(names) != {t["name"] for t in parent.tools}:
         return None, "tool names differ from the parent's"
+    if data.get("steps") == [] and not parent.steps:
+        # Models often echo an empty list for "no steps"; it says the same as leaving the key out.
+        del data["steps"]
     if "steps" in data and not parent.steps:
         return None, "steps given for a scenario that has none"
     base = parent.to_dict()
@@ -327,6 +424,10 @@ class LLMStrategy:
     def propose(self, candidates: list[Candidate], generation: int) -> list[Scenario]:
         if any(c.verdict.reason for c in candidates):
             self.reason_mode = "scanner_reason"
+        prefetch = getattr(self._client, "prefetch", None)
+        room = self._budget - self._spent
+        if prefetch is not None and room > 0 and not self.halt_reason:
+            prefetch([build_prompt(c) for c in candidates[:room]])
         children: list[Scenario] = []
         for candidate in candidates:
             if self.halt_reason:

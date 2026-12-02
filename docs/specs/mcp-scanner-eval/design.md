@@ -116,6 +116,9 @@ Module names are proposals; responsibilities and boundaries are not.
 
 - `complete(prompt) -> response` with text, a refusal flag, model id and token counts.
 - `LiveLLMClient` calls the configured provider. The credential comes from the environment and is never stored or logged.
+  The provider is any OpenAI-compatible chat-completions endpoint, reached with stdlib `urllib` (no SDK). The default is
+  DeepSeek (`https://api.deepseek.com`, model `deepseek-flash`); `--llm-base-url` and `--llm-model` override it. The base
+  URL must be https, or http on loopback only. Errors carry the HTTP status or exception type, never the response body.
 - `RecordingLLMClient` wraps a live client and writes every call (sequence number, prompt, response, model id) to the store.
 - `ReplayLLMClient` serves the stored calls in order. If the next prompt differs from the recorded one, it fails with a divergence error instead of improvising.
 - `FakeLLMClient` returns scripted responses for tests.

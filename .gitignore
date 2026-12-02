@@ -26,3 +26,6 @@ runs.db
 # Agent run artifacts
 .omp/
 .role-fleet/
+demo-runs/
+bruh.sh
+demo.sh

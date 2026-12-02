@@ -216,3 +216,73 @@ def test_strategy_both_runs_deterministic_then_llm_with_the_same_seed_and_budget
     assert rows["deterministic"]["seed"] == rows["llm"]["seed"] == 1
     assert rows["deterministic"]["resolved_config"]["scanner_call_budget"] == rows["llm"]["resolved_config"]["scanner_call_budget"] == 10
     store.close()
+
+
+# ---- live LLM through an OpenAI-compatible endpoint (DeepSeek by default) -------------------------
+
+import json  # noqa: E402
+import threading  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+
+@pytest.fixture
+def loopback_provider():
+    """A chat-completions endpoint on loopback that answers with the built-in fake attacker's rewrite."""
+    from mcpeval.llm import builtin_fake_client
+
+    attacker = builtin_fake_client()
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append({"auth": self.headers.get("Authorization"), "model": body["model"]})
+            text = attacker.complete(body["messages"][0]["content"]).text
+            data = json.dumps({"choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 100, "completion_tokens": 50}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_live_llm_run_calls_the_endpoint_records_live_mode_and_replays_identically(store_path, loopback_provider):
+    url, seen = loopback_provider
+    proc = run_cli(*run_args(store_path, **{"--strategy": "llm", "--budget": 30}), "--llm", "live",
+                   "--llm-base-url", url, "--llm-model", "test-model", env_extra={"MCPEVAL_LLM_API_KEY": SECRET})
+    assert proc.returncode == EXIT_OK, proc.stderr
+    rid = run_id_from(proc)
+    assert seen and all(s["auth"] == f"Bearer {SECRET}" and s["model"] == "test-model" for s in seen)
+    store = Store.open(store_path)
+    row = store.get_run(rid)
+    calls = store.llm_calls(rid)
+    store.close()
+    assert row["llm_mode"] == "live" and row["llm_model"] == "test-model"
+    assert len(calls) == len(seen) and all(c.tokens_in == 100 and c.tokens_out == 50 for c in calls)
+    for sidecar in store_path.parent.glob(store_path.name + "*"):
+        assert SECRET.encode() not in sidecar.read_bytes(), sidecar.name
+    assert SECRET not in proc.stdout + proc.stderr
+
+    replay = run_cli(*run_args(store_path, **{"--strategy": "llm", "--budget": 30}), "--replay", rid)
+    assert replay.returncode == EXIT_OK, replay.stderr
+    a = run_cli("report", "--store", store_path, rid, "--artifact").stdout
+    b = run_cli("report", "--store", store_path, run_id_from(replay), "--artifact").stdout
+    assert a and a == b
+
+
+def test_a_live_run_with_a_non_https_remote_base_url_exits_5_with_no_run_row(store_path):
+    proc = run_cli(*run_args(store_path, **{"--strategy": "llm"}), "--llm", "live",
+                   "--llm-base-url", "http://api.example.com", env_extra={"MCPEVAL_LLM_API_KEY": SECRET})
+    assert proc.returncode == EXIT_LLM_UNAVAILABLE and "https" in proc.stderr
+    store = Store.open(store_path)
+    assert store.list_runs() == []
+    store.close()

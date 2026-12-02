@@ -80,7 +80,7 @@ def installation_id() -> str:
 
 @dataclass(frozen=True)
 class SandboxLimits:
-    memory: str = "256m"
+    memory: str = "768m"  # the Cisco scanner alone peaks near 305 MB after import
     cpus: str = "1"
     pids: int = 64
     nofile: int = 256

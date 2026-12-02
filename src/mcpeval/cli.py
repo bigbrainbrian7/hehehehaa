@@ -57,6 +57,10 @@ def _parser() -> argparse.ArgumentParser:
     run_p.add_argument("--image", help="pinned runner image for a sandboxed run")
     run_p.add_argument("--llm", choices=["fake", "live"], help="LLM client for the llm strategy")
     run_p.add_argument("--replay", metavar="RUN_ID", help="replay the LLM calls recorded by an earlier run")
+    run_p.add_argument("--llm-model", help="model for --llm live (default: deepseek-flash)")
+    run_p.add_argument(
+        "--llm-base-url", help="OpenAI-compatible endpoint for --llm live (default: https://api.deepseek.com)"
+    )
 
     report_p = sub.add_parser("report", help="print a run summary")
     report_p.add_argument("--store", required=True, type=Path)
@@ -71,13 +75,18 @@ def _list_scanners() -> int:
     return EXIT_OK
 
 
-def _llm_client(choice: str | None) -> Any:
+def _llm_client(args: argparse.Namespace) -> Any:
     from mcpeval import llm
 
-    if choice == "fake":
+    if args.llm == "fake":
         return llm.builtin_fake_client()
-    if choice == "live":
-        raise LLMUnavailableError("no live LLM provider is configured in this build")
+    if args.llm == "live":
+        model = args.llm_model or llm.DEFAULT_LIVE_MODEL
+        try:
+            transport = llm.openai_chat_transport(args.llm_base_url or llm.DEFAULT_LIVE_BASE_URL, model)
+            return llm.LiveLLMClient(model=model, transport=transport)
+        except llm.LLMConfigError as exc:
+            raise LLMUnavailableError(str(exc)) from None
     return None
 
 
@@ -85,6 +94,8 @@ def _run(args: argparse.Namespace) -> int:
     strategies = ["deterministic", "llm"] if args.strategy == "both" else [args.strategy]
     if "llm" in strategies and args.llm is None and args.replay is None:
         raise LLMUnavailableError("the llm strategy needs --llm or --replay")
+    # Built once, before any run starts, so a bad live configuration is refused with no run row.
+    llm_client = _llm_client(args) if "llm" in strategies and args.replay is None else None
     cancel = threading.Event()
 
     def stop(signum: int, frame: FrameType | None) -> None:
@@ -104,12 +115,11 @@ def _run(args: argparse.Namespace) -> int:
                 runtime=args.runtime,
                 image=args.image,
             )
-            llm_client = _llm_client(args.llm) if strategy == "llm" and args.replay is None else None
             result = run(
                 request,
                 store,
                 cancel=cancel,
-                llm_client=llm_client,
+                llm_client=llm_client if strategy == "llm" else None,
                 replay_of=args.replay if strategy == "llm" else None,
                 lock_path=f"{args.store}.lock",
             )

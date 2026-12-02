@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -25,6 +28,12 @@ class CiscoStatic:
 
     id = SCANNER_ID
 
+    def __init__(self) -> None:
+        # The runner forks a child per scan; importing here, in the parent, lets every child inherit
+        # the loaded scanner instead of paying the ~2 s import on each scan.
+        if self._in_process():
+            import mcpscanner.cli  # noqa: F401
+
     def describe(self) -> dict[str, Any]:
         return {
             "kind": "third_party",
@@ -38,6 +47,30 @@ class CiscoStatic:
             "supplies_reasons": True,
             "timeout_s": ADAPTER_TIMEOUT_S,
         }
+
+    def _in_process(self) -> bool:
+        # Importing the scanner costs ~2 s per process; calling its CLI entry point in this long-lived
+        # process gives byte-identical output in ~0.03 s. A configured binary still wins, for tests.
+        return not os.environ.get("MCPEVAL_CISCO_BIN") and importlib.util.find_spec("mcpscanner") is not None
+
+    def _run_in_process(self, arguments: list[str]) -> subprocess.CompletedProcess[str]:
+        import sys
+
+        from mcpscanner.cli import cli_entry_point
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        saved_argv = sys.argv
+        sys.argv = [DEFAULT_BIN, *arguments]
+        code: int | str | None
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli_entry_point()
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            sys.argv = saved_argv
+        returncode = code if isinstance(code, int) else (0 if code is None else 1)
+        return subprocess.CompletedProcess(sys.argv, returncode, stdout.getvalue(), stderr.getvalue())
 
     def _binary(self) -> str | None:
         configured = os.environ.get("MCPEVAL_CISCO_BIN")
@@ -78,8 +111,9 @@ class CiscoStatic:
     def scan(self, scenario: Scenario) -> Verdict:
         if scenario.steps:
             return self._error("scanner_garbage", "cisco static mode cannot express ordered tool steps")
-        binary = self._binary()
-        if binary is None:
+        in_process = self._in_process()
+        binary = None if in_process else self._binary()
+        if not in_process and binary is None:
             return self._error("adapter_exception", f"{DEFAULT_BIN} is not installed in this environment")
         with tempfile.TemporaryDirectory(prefix="mcpeval-cisco-", dir="/tmp") as directory:
             tools_path = Path(directory) / "tools.json"
@@ -87,8 +121,7 @@ class CiscoStatic:
                 tools_path.write_text(json.dumps(self._tools_payload(scenario), ensure_ascii=False), encoding="utf-8")
             except OSError as exc:
                 return self._error("adapter_exception", f"cannot write the tools file: {type(exc).__name__}: {exc}")
-            command = [
-                binary,
+            arguments = [
                 "--analyzers",
                 "yara",
                 "--format",
@@ -100,19 +133,26 @@ class CiscoStatic:
                 str(tools_path),
             ]
             try:
-                completed = subprocess.run(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    timeout=SCANNER_TIMEOUT_S,
-                    env=self._environment(),
-                    check=False,
-                )
+                if in_process:
+                    completed = self._run_in_process(arguments)
+                else:
+                    completed = subprocess.run(
+                        [str(binary), *arguments],
+                        capture_output=True,
+                        text=True,
+                        timeout=SCANNER_TIMEOUT_S,
+                        env=self._environment(),
+                        check=False,
+                    )
             except subprocess.TimeoutExpired:
                 return self._error("scanner_timeout", f"cisco static scan exceeded {SCANNER_TIMEOUT_S:g}s")
             except OSError as exc:
-                return self._error("adapter_exception", f"cannot run {binary}: {type(exc).__name__}: {exc}")
-        raw = completed.stdout.strip()
+                return self._error("adapter_exception", f"cannot run {binary or DEFAULT_BIN}: {type(exc).__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001 - an in-process scanner crash is an error verdict, never an allow
+                return self._error("adapter_exception", f"in-process scan failed: {type(exc).__name__}: {exc}")
+            # The scanner echoes the tools file path; the random temp dir would make the raw output, and
+            # every LLM prompt built from it, differ between a run and its replay.
+            raw = completed.stdout.strip().replace(str(tools_path), "tools.json")
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip()
             return self._error("adapter_exception", f"scanner exited {completed.returncode}: {detail}")

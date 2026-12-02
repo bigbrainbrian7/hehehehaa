@@ -181,6 +181,11 @@ Change a name here and in the tests together.
   before a run row; a startup/isolation failure finalises the created run as `errored` and removes the container.
 - CLI `run` accepts `--runtime`, `--image` and `--strategy both`. `both` runs deterministic then LLM with the same
   seed and budgets and prints `strategy=<s> run_id=<id>` for each.
+- CLI `run --llm live` uses `mcpeval.llm.openai_chat_transport(base_url, model, timeout_s=120)` with `--llm-base-url`
+  (default `DEFAULT_LIVE_BASE_URL`, DeepSeek) and `--llm-model` (default `DEFAULT_LIVE_MODEL`). The transport raises
+  `LLMTransportError` on HTTP errors and malformed bodies and `LLMConfigError` for a non-https remote URL or an empty
+  model; the CLI maps a configuration error to exit 5 before any run row exists. A reply whose `steps` is an empty list
+  for a definition-only scenario is read as no steps.
 
 ### Reviewed corpus and real adapter
 
