@@ -6,6 +6,8 @@ fake attacker, not a live model, and the reproducibility rerun/replay was skippe
 
 This is a measurement, not a pass/fail test.
 
+The remaining MVP gaps are listed in `docs/mvp-gaps.md`.
+
 ## Configuration
 
 ```
