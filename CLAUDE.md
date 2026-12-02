@@ -76,7 +76,6 @@ A change is done only when all of these are true:
 
 ## Git
 
-- Work on a branch, not directly on `main`.
 - Small, focused commits. Message: imperative subject under ~72 chars, body explains *why*.
 - Never use `--no-verify`, force-push shared branches, or rewrite published history.
 - Commit or push only when asked.
