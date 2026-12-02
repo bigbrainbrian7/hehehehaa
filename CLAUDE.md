@@ -1,27 +1,25 @@
 # CLAUDE.md
 
-<!-- Fill in the TODOs once the project exists. Keep this file under ~200 lines;
-     move detail into docs/ and link to it. -->
 
 ## Project
 
-TODO: One or two sentences: what this is and who it is for.
+A local, CLI-only harness that stress-tests MCP scanners (such as mcp-scan) with an attack and benign corpus plus deterministic and LLM-guided evasion search, and reports detection, false positive and evasion rates. For people who evaluate or build MCP scanners.
 
 ## Tech stack
 
-TODO: Language/runtime versions, framework, database, test runner, linter/formatter.
+Python 3.12, `uv` for environments and the lockfile, PyYAML (the only runtime dependency), SQLite (stdlib) for the run store, pytest, ruff, mypy (strict on `src/`). No web framework.
 
 ## Commands
 
-TODO: Replace with the real commands. Agents should run these, not guess.
+Agents should run these, not guess.
 
 ```
-install:   TODO
-dev:       TODO
-test:      TODO   # single test: TODO
-lint:      TODO
-typecheck: TODO
-build:     TODO
+install:   uv sync
+dev:       uv run mcpeval --help
+test:      uv run pytest   # single test: uv run pytest tests/unit/test_model.py::test_name
+lint:      uv run ruff check .
+typecheck: uv run mypy
+build:     uv build
 ```
 
 ## Workflow

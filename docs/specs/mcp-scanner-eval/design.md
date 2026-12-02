@@ -439,3 +439,7 @@ Built by `table` from recorded runs, one row per real scanner. Columns are defin
 - Which additional scanners qualify as testable is unknown until installed and run offline.
 - Real-server benign descriptions require licence checks before files are committed.
 - Default budgets and bandit parameters are starting points, not tuned or evidence of exhaustive search.
+
+## T2 spike findings
+
+See `docs/scanner-survey.md`. mcp-scan (snyk-agent-scan) needs a live server, the network and an account, so it is not testable under FR2. Cisco `mcp-scanner` in `static` mode takes a tools JSON file offline and gives block reasons, so the first real adapter feeds it tool definitions directly and no stub MCP server is needed for the MVP scanner. It cannot express tool updates or outputs, so multi-step scenarios are unsupported for it. No scenario-model change is required.

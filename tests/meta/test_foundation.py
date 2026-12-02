@@ -93,7 +93,7 @@ def sections():
 
 
 def candidates():
-    return {name: body for name, body in sections().items() if re.search(r"^\s*Testable:", body, re.M | re.I)}
+    return {name: body for name, body in sections().items() if re.search(r"^\s*-?\s*\**Testable\**:", body, re.M | re.I)}
 
 
 def test_survey_covers_mcp_scan_and_at_least_one_other_candidate():

@@ -17,14 +17,14 @@ Tasks marked **Ask first** touch a CLAUDE.md approval item (dependencies, toolin
 
 ## Phase 0: foundation and risk
 
-- [ ] **T1. Project scaffold and tooling** (Ask first: dependencies, tooling)
+- [x] **T1. Project scaffold and tooling** (Ask first: dependencies, tooling)
   - Python 3.12 package `mcpeval` in `src/`, with `uv`, pytest, ruff and mypy, with the lockfile committed.
   - Propose runtime dependencies (validation, YAML, statistics if the stdlib is not enough; later Docker client and LLM provider SDK) and get approval before adding them. No web framework. Phase 1 needs no Docker client and no live LLM SDK.
   - Fill the TODO sections in `CLAUDE.md` with the actual project, stack and commands.
   - Tests: `tests/meta/test_foundation.py` (T1 part), `tests/acceptance/test_gates.py`.
   - Done when: a fresh checkout runs documented install, lint, typecheck and test commands.
 
-- [ ] **T2. Spike: real scanner inputs, capabilities and block reasons** (time-boxed; notes, not production code)
+- [x] **T2. Spike: real scanner inputs, capabilities and block reasons** (time-boxed; notes, not production code)
   - Install mcp-scan and 1-2 other candidates in throwaway containers. Record exact commands, input form, live-server needs, multi-tool/multi-step support, state reset, output form, whether the output says why something was blocked, account/key/outside-network needs, offline behavior and version/image pinning.
   - Save a few real outputs for blocked and allowed inputs. They seed the adapter tests and the attacker prompt design.
   - Apply the testable bar in FR2. Write findings to `docs/scanner-survey.md`.
