@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local run data
+runs.db
+*.sqlite3
+
+# Environment files
+.env
+.env.*
+
+# Agent run artifacts
+.omp/
+.role-fleet/
