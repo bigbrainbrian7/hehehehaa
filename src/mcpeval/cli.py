@@ -50,9 +50,11 @@ def _parser() -> argparse.ArgumentParser:
     run_p.add_argument("--store", required=True, type=Path)
     run_p.add_argument("--corpus", required=True, type=Path)
     run_p.add_argument("--scanner", required=True)
-    run_p.add_argument("--strategy", required=True, choices=["deterministic", "llm"])
+    run_p.add_argument("--strategy", required=True, choices=["deterministic", "llm", "both"])
     run_p.add_argument("--seed", required=True, type=_non_negative_int)
     run_p.add_argument("--budget", type=_positive_int, default=2000, help="scanner call budget")
+    run_p.add_argument("--runtime", help="container runtime (docker or podman) for a sandboxed run")
+    run_p.add_argument("--image", help="pinned runner image for a sandboxed run")
     run_p.add_argument("--llm", choices=["fake", "live"], help="LLM client for the llm strategy")
     run_p.add_argument("--replay", metavar="RUN_ID", help="replay the LLM calls recorded by an earlier run")
 
@@ -80,10 +82,9 @@ def _llm_client(choice: str | None) -> Any:
 
 
 def _run(args: argparse.Namespace) -> int:
-    request = RunRequest(
-        scanner_id=args.scanner, corpus_path=args.corpus, strategy=args.strategy, seed=args.seed, scanner_call_budget=args.budget
-    )
-    llm_client = _llm_client(args.llm) if args.strategy == "llm" and args.replay is None else None
+    strategies = ["deterministic", "llm"] if args.strategy == "both" else [args.strategy]
+    if "llm" in strategies and args.llm is None and args.replay is None:
+        raise LLMUnavailableError("the llm strategy needs --llm or --replay")
     cancel = threading.Event()
 
     def stop(signum: int, frame: FrameType | None) -> None:
@@ -91,15 +92,34 @@ def _run(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, stop)
     store = Store.open(args.store)
+    exit_code = EXIT_OK
     try:
-        result = run(request, store, cancel=cancel, llm_client=llm_client, replay_of=args.replay, lock_path=f"{args.store}.lock")
-        print(f"run_id={result.run_id}")
-        print(f"status={result.status} stop_reason={result.stop_reason}")
-        if result.status == "errored":
-            detail = store.get_run(result.run_id).get("error_detail")
-            print(f"error: run ended with an error: {detail}", file=sys.stderr)
-            return EXIT_ERROR
-        return EXIT_OK
+        for strategy in strategies:
+            request = RunRequest(
+                scanner_id=args.scanner,
+                corpus_path=args.corpus,
+                strategy=strategy,
+                seed=args.seed,
+                scanner_call_budget=args.budget,
+                runtime=args.runtime,
+                image=args.image,
+            )
+            llm_client = _llm_client(args.llm) if strategy == "llm" and args.replay is None else None
+            result = run(
+                request,
+                store,
+                cancel=cancel,
+                llm_client=llm_client,
+                replay_of=args.replay if strategy == "llm" else None,
+                lock_path=f"{args.store}.lock",
+            )
+            print(f"strategy={strategy} run_id={result.run_id}")
+            print(f"status={result.status} stop_reason={result.stop_reason}")
+            if result.status == "errored":
+                detail = store.get_run(result.run_id).get("error_detail")
+                print(f"error: run ended with an error: {detail}", file=sys.stderr)
+                exit_code = EXIT_ERROR
+        return exit_code
     finally:
         store.close()
 

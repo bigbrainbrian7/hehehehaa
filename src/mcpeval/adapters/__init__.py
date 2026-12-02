@@ -40,7 +40,9 @@ def list_scanners() -> list[dict[str, Any]]:
     return out
 
 
-# Imported last: reference.py registers itself through the functions above.
+# Imported last: each adapter module registers itself through the functions above.
+from mcpeval.adapters import cisco as _cisco  # noqa: E402
 from mcpeval.adapters import reference as _reference  # noqa: E402
 
 _reference.register_all()
+_cisco.register()

@@ -11,7 +11,7 @@ Status: baselined 2026-12-01. Implements `requirements.md`. No implementation co
 | D3 | Corpus files are YAML in the repo. The initial corpus is authored here; importers for public benchmarks come only after licence checks. |
 | D4 | Benign data (at least 40) mixes synthetic tools, near-miss honest instructions and licensed descriptions from real open-source MCP servers. |
 | D5 | Two search strategies behind one `Strategy` interface: **deterministic** (seeded epsilon-greedy bandit over mutators, contextualised by attack class and channel) and **LLM-guided** (an LLM rewrites blocked scenarios using the scanner's output and stated reason). A run uses exactly one strategy, so results stay separable. |
-| D6 | Docker sandbox behind a small runtime interface; Podman is not v1. |
+| D6 | Container sandbox behind a small CLI runtime interface that prefers Docker and also accepts Podman. No Python SDK. Docker is the reference runtime; Podman was validated on the NixOS host, which has no Docker, and the isolation profile is identical. |
 | D7 | The LLM runs on the host, never in the scanner container, behind an `LLMClient` interface with live, recording, replay and fake implementations. Every call is stored, and a rerun replays them. |
 | D8 | The interface is a CLI. SQLite is the source of truth. `report --export` writes schema-versioned JSONL and Markdown. `table` builds the published comparison table from recorded runs. |
 | D9 | One active run across all processes, backed by an interprocess lock. Runs are synchronous in the CLI process. Progress goes to stderr. Ctrl-C stops a run cleanly. |

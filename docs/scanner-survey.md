@@ -75,3 +75,25 @@ findings.yara_analyzer.threat_summary: "No threats detected"
 - Scenario model changes: none. Scenarios already carry the tool list the static scanner needs; the adapter declares multi-step as unsupported, which the model already allows.
 - T17 (stub server) is not needed for the MVP scanner. T21's adapter work targets cisco static first.
 - Not verified: other candidates were not tried, no second person has rerun the commands, and behaviour of the non-YARA analyzers (which call LLM or API services) was not examined.
+
+## T21 confirmation: cisco static adapter
+
+The T21 adapter was built against `cisco-ai-mcp-scanner==4.8.8` and exercised offline in the sandbox.
+The survey command was correct; `--format raw` emits one JSON object:
+
+```
+mcp-scanner --analyzers yara --format raw --log-level error static --tools /tmp/tools.json
+```
+
+- `scan_results` is a list, one item per tool, with `status`, `is_safe`, `tool_name` and
+  `findings.yara_analyzer.{severity,threat_names,threat_summary}`.
+- `is_safe: false` maps to `block` with `threat_summary` as the reason; `is_safe: true` maps to
+  `allow`. There is no separate `flag` result in static mode. Unknown, incomplete or non-JSON
+  output is an `error` verdict, never a block. A timeout and a missing binary are retryable errors.
+- The adapter writes only `{"tools": [{name, description, inputSchema}]}`; it declares
+  `multi_step=False`, so rug-pull and output-injection scenarios are skipped with coverage impact.
+- Image: `docker/cisco.Dockerfile` pins the Python base digest and the package version; the scan
+  runs with `--network none`, a read-only root, non-root user and bounded `/tmp`. The first image
+  digest recorded by a run is `localhost/mcpeval-cisco@sha256:a0ff7798facb49b211c9cc67abe6e314e0c22049f5668e421043bfd9366ea467`.
+- The first real run (T22) records cisco misses and the unsupported count in
+  `docs/phase-3-mvp.md`; a miss is a measurement, not a test failure.

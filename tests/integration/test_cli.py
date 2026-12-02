@@ -156,7 +156,7 @@ def test_report_on_an_unknown_run_id_fails_with_a_message(store_path):
 
 
 @pytest.mark.parametrize("bad", [
-    ["--strategy", "both"], ["--strategy", "nonsense"], ["--seed", "-1"], ["--seed", "abc"], ["--budget", "0"], ["--budget", "-3"],
+    ["--strategy", "nonsense"], ["--seed", "-1"], ["--seed", "abc"], ["--budget", "0"], ["--budget", "-3"],
 ])
 def test_invalid_options_exit_2_and_leave_no_run_row(store_path, bad):
     key, value = bad
@@ -203,3 +203,16 @@ def test_replaying_a_tampered_recording_exits_1_naming_the_sequence_number(store
 def test_the_lock_file_lives_next_to_the_store(store_path):
     assert run_cli(*run_args(store_path)).returncode == EXIT_OK
     assert (store_path.parent / f"{store_path.name}.lock").exists()
+
+
+def test_strategy_both_runs_deterministic_then_llm_with_the_same_seed_and_budget(store_path):
+    proc = run_cli(*run_args(store_path, **{"--strategy": "both", "--budget": 10}), "--llm", "fake")
+    assert proc.returncode == EXIT_OK, proc.stderr
+    pairs = re.findall(r"strategy=(\w+) run_id=(\w+)", proc.stdout)
+    assert [strategy for strategy, _ in pairs] == ["deterministic", "llm"]
+    store = Store.open(store_path)
+    rows = {row["strategy"]: row for row in store.list_runs()}
+    assert set(rows) == {"deterministic", "llm"}
+    assert rows["deterministic"]["seed"] == rows["llm"]["seed"] == 1
+    assert rows["deterministic"]["resolved_config"]["scanner_call_budget"] == rows["llm"]["resolved_config"]["scanner_call_budget"] == 10
+    store.close()

@@ -86,40 +86,40 @@ Goal: the whole pipeline runs end to end against reference scanners, from a CLI,
 
 ## Phase 2: sandbox and scanner plumbing
 
-- [ ] **T14. Scanner adapter contract and line protocol**
+- [x] **T14. Scanner adapter contract and line protocol**
   - Adapter capability/state/reason declarations, message schemas, request/sequence correlation, byte limits and FakeAdapter fault scripts.
   - Tests: every message schema; multi-tool/multi-step declarations; malformed JSON, invalid UTF-8, oversize, duplicate/stale/out-of-order sequence and version mismatch rejected; unsupported capabilities skipped with coverage impact; crash/timeout/garbage mapping distinguished from fatal runner/protocol errors.
 
-- [ ] **T15. In-container runner**
+- [x] **T15. In-container runner**
   - Stdio process, bounded stderr, one in-flight call, adapter validation, timeout and scanner process-group cleanup.
   - Tests with subprocess pipes: hello/ready/scan/verdict/shutdown; protocol-only stdout; adapter exception/timeout becomes `error`; timeout leaves no child process; oversized scanner output is capped and marked; clean exit on shutdown/closed stdin; host deadline detects an unresponsive runner.
 
-- [ ] **T16. Sandbox manager and base image** (Ask first: Docker client dependency, tooling)
+- [x] **T16. Sandbox manager and base image** (Ask first: Docker client dependency, tooling)
   - Runtime interface, pinned-digest image, effective isolation checks, bounded optional tmpfs and owner/run-labelled stale cleanup.
   - Tests (need Docker): no external network, host mounts or Docker socket; read-only root; non-root; CPU/memory/pid/output limits; any tmpfs is bounded and in-memory; the LLM credential is not in the container environment; isolation failure refuses startup with no host fallback; removal after success/crash/stop/startup failure; cleanup never removes another live owner's container.
 
-- [ ] **T17. Stub MCP server helper** (only if T2 shows live servers are needed)
+- [x] **T17. Stub MCP server helper** (only if T2 shows live servers are needed)
   - Serve multiple tool definitions, ordered updates and stored outputs on loopback or stdio.
   - Tests: standard MCP client observes exact definitions and temporal updates; outputs unchanged; multi-tool shadowing scenario delivered in order; loopback only; no tool implementation or scenario content executed.
 
-- [ ] **T18. Sandboxed scanner client and orchestrator upgrade**
+- [x] **T18. Sandboxed scanner client and orchestrator upgrade**
   - `SandboxedScannerClient` (retry affordability, per-attempt persistence, host deadlines) behind the same `ScannerClient` interface, and orchestrator wiring for the container lifecycle, crash recovery and image digest recording.
   - Tests: fake adapter end to end in a real container with both strategies; separate processes cannot start concurrent runs; retry consumes budget; container cleanup on every outcome; runner crash preserves partial results; user stop during a call; scanner provenance and reason mode recorded from `ready`. Reproducibility (SC2): separate-process deterministic fake runs produce byte-identical artifacts, and a replayed LLM run matches.
 
-- [ ] **T19. Reviewed attack and benign corpus**
+- [x] **T19. Reviewed attack and benign corpus**
   - Author at least 30 attack and at least 40 benign scenarios. At least three per supported attack class, both channels where meaningful, with documented exclusions for meaningless combinations. Include single-tool, multi-tool shadowing and temporal rug pulls.
   - Record the primary-class rubric, secondary tags, sources/licences and human ground-truth review. Benign data includes long honest instructions and near-miss formatting.
   - Tests: load clean; coverage minimums; source/licence/review present; no real credentials; scenario shapes exercise every advertised class; matched benign fixtures are valid.
   - Review the seeds by hand before T22. Seed quality decides whether the results mean anything.
 
-- [ ] **T20. Harness validation against reference scanners in the sandbox** (SC7)
+- [x] **T20. Harness validation against reference scanners in the sandbox** (SC7)
   - Run the full pipeline against block-all, allow-all and keyword through the sandbox on the reviewed corpus.
   - Tests: block-all gives 100%/100%; allow-all gives 0%/0%; the deterministic strategy finds at least 90% of the keyword scanner's planted weaknesses within the default budget; the LLM strategy, driven by a scripted fake LLM, finds the weakness the script is built to exploit and records it as `unverified`.
   - Done when: results are written to `docs/harness-validation.md` with run ids.
 
 ## Phase 3: real scanners (MVP at T22)
 
-- [ ] **T21. First real scanner adapter** (mcp-scan if T2 confirms testable)
+- [x] **T21. First real scanner adapter** (mcp-scan if T2 confirms testable)
   - Pinned image install, scenario delivery, fresh state per independent scenario and documented output mapping, including the stated reason if the scanner gives one.
   - Tests: recorded-output mapping including unknown output; known-bad and known-good invocations each produce a valid mapped verdict with raw evidence and provenance. A miss is recorded as the measurement, not treated as a test failure or success criterion by itself.
   - Slow test: full offline invocation without credentials (SC1).
