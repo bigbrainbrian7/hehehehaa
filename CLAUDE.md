@@ -79,6 +79,7 @@ A change is done only when all of these are true:
 - Small, focused commits. Message: imperative subject under ~72 chars, body explains *why*.
 - Never use `--no-verify`, force-push shared branches, or rewrite published history.
 - Commit or push only when asked.
+- When asked to push, push to `main`.
 
 ## Boundaries
 
