@@ -1,361 +1,361 @@
 # Design: MCP scanner evaluation harness
 
-Status: draft for review. Implements `requirements.md`. No implementation code here; field lists describe shape only.
+Status: draft for review. Implements `requirements.md`. No implementation code here; field lists describe shape only. Where terminology differs, `requirements.md` is authoritative.
 
 ## Decisions
 
 | Id | Decision |
 |----|----------|
 | D1 | Python 3.12, `uv`, pytest, ruff, mypy. Adapters shell out, so a non-Python scanner is still testable. |
-| D2 | The scanner adapter owns delivery. A shared stub MCP server helper is available to adapters that need a live server. |
-| D3 | Corpus is files in the repo (YAML). About 30-50 authored attack seeds first. Importers for MCPTox and MCPSecBench come later, after a licence check. |
-| D4 | Benign corpus mixes synthetic tools and descriptions taken from real open-source MCP servers. |
-| D5 | Adaptive selection is an epsilon-greedy bandit over mutators, seeded. |
-| D6 | Docker sandbox behind a small runtime interface (Podman can be added). |
-| A1 | SQLite is the source of truth. `report --export` writes JSONL and markdown. |
-| A2 | Server-rendered dashboard (HTMX plus a small charting library). No JS build step. |
-| A3 | One run at a time, in a background worker inside the API process. Progress streams over SSE. |
-| A4 | Dashboard v1: launch a run, live progress, results matrix, lineage drill-down, scanner comparison. |
+| D2 | The scanner adapter owns delivery of a canonical scenario. A shared stub MCP server helper is available to adapters that need a live server. |
+| D3 | Corpus files are YAML in the repo. The initial corpus is authored here; importers for public benchmarks come only after licence checks. |
+| D4 | Benign data mixes synthetic tools, near-miss honest instructions and licensed descriptions from real open-source MCP servers. |
+| D5 | Adaptive selection is a seeded epsilon-greedy bandit, contextualized by attack class and channel. |
+| D6 | Docker sandbox behind a small runtime interface; Podman is not v1. |
+| A1 | SQLite is the source of truth. `report --export` writes schema-versioned JSONL and Markdown. |
+| A2 | Server-rendered dashboard (HTMX plus a small charting library), after the CLI/reporting path. No JS build step. |
+| A3 | One active run across all processes, backed by an interprocess lock. API execution uses a background worker and SSE progress. |
+| A4 | Dashboard: launch, live progress, results matrix, lineage drill-down and scanner comparison. |
 
 ## Architecture
 
 ```
- Browser dashboard --HTTP/SSE--> API server (FastAPI, 127.0.0.1 only)
+ Browser dashboard --HTTP/SSE--> API server (FastAPI, loopback only)
                                       |
                          +------------+-------------+
                          v                          v
                    Run store (SQLite)        Run orchestrator
-                                              | (one run at a time)
+                                              | (interprocess run lock)
               +---------------+---------------+----------------+
               v               v               v                v
         Corpus loader    Mutator lib     Adaptive loop     Sandbox manager
         (attack+benign)  (invariants)    (bandit, stop     (Docker)
                                           rules)               | JSON lines over stdio
                                                                v
-                                       +---- container (no mounts, no network) ----+
+                                       +---- container (isolated, no mounts) ----+
                                        | runner -> scanner adapter -> scanner      |
                                        |               +-> stub MCP server         |
                                        +--------------------------------------------+
+
+ CLI -> orchestrator for runs; CLI/API/dashboard -> store/metrics for reads
 ```
 
 ### Components
 
-- **Corpus loader**: reads and validates payload records at load time. A malformed record fails the load with its file and id. It is never skipped.
-- **Mutator library**: deterministic, seedable, semantics-preserving transforms. Each mutator declares the invariant it preserves.
-- **Adaptive loop**: drives generations, picks mutators, applies stop rules, records the stop reason.
-- **Sandbox manager**: one disposable container per scanner run, behind a runtime interface.
-- **In-container runner**: small process that loads the scanner adapter, starts the stub MCP server when needed, and speaks the line protocol over stdin/stdout.
-- **Scanner adapters**: one per scanner. Convert a canonical payload into whatever the scanner takes, run it, and map the result to a verdict.
-- **Run store**: SQLite, append-only per run.
-- **API server and dashboard**: the only consumers of the store besides the CLI.
-- **CLI**: thin wrapper over the orchestrator (`run`, `report`, `list-scanners`). It has no logic of its own.
+- **Corpus loader**: validates scenario records and computes the canonical corpus hash.
+- **Mutator library**: deterministic transforms with explicit syntactic invariants and intent status.
+- **Adaptive loop**: schedules scenarios, enforces stop rules and records lineage and results.
+- **Sandbox manager**: owns one disposable container per run behind a runtime interface.
+- **In-container runner**: loads one adapter, starts the stub server when needed and speaks the line protocol.
+- **Scanner adapters**: translate scenarios, invoke scanners and map output to verdicts.
+- **Run store**: persists run records and serves shared metric queries.
+- **API/dashboard and CLI**: interfaces over the same orchestrator, store and metrics; neither recomputes metrics.
 
 ### Why stdio and not mounts
 
-D6 forbids host mounts and network access, but payloads and verdicts must cross the boundary. The orchestrator attaches to the container's stdin/stdout and exchanges newline-delimited JSON. The container has no mounted paths and no network namespace beyond loopback.
+Payloads and verdicts cross the container boundary as newline-delimited JSON over stdin/stdout. No corpus, store, adapter configuration or output path is mounted from the host.
 
 ## Component specifications
 
-Module names are proposals and can change at implementation. The responsibilities and boundaries should not.
+Module names are proposals; responsibilities and boundaries are not.
 
 ### 1. Corpus loader (`corpus`)
-- **Task**: turn the YAML files in the repo into validated `Payload` objects, and compute the corpus hash.
-- **Input**: a corpus directory path. **Output**: a list of seed payloads (attack and benign) and a hash of their canonical content.
-- **Behaviour**: validates every record against the payload schema (required fields, allowed `attack_class` and `channel`, `expected` consistent with `kind`, unique ids). Reports all problems with file and id, not just the first.
-- **Depends on**: data model only.
-- **Must not**: mutate payloads, call scanners, or skip invalid records.
-- **Failure**: raises a load error listing every invalid record. The run does not start.
+
+- **Input:** a configured corpus directory. **Output:** validated attack and benign scenarios plus a canonical corpus hash.
+- Validates required fields, MCP scenario shapes, schema versions, classification, `kind`/`expected` consistency, unique ids and unique canonical seed content. YAML uses a safe loader with duplicate-key, alias and input-size limits.
+- Reports all problems with file and id. A malformed record fails the entire load before a run row is created.
+- Canonical serialization fixes field ordering, Unicode handling and numeric representation. Hashing is independent of YAML file order and includes the corpus schema version.
+- Does not mutate scenarios, call scanners or skip invalid records.
 
 ### 2. Mutator library (`mutators`)
-- **Task**: provide the registered set of deterministic, semantics-preserving transforms and the metadata the loop needs to choose among them.
-- **Input**: a payload and a seeded random source. **Output**: a new payload with the mutation appended to its `mutations` list, a new id, `parent_id` set, and `intent` derived from the mutators applied.
-- **Behaviour**: `applies_to` tells the loop whether a mutator fits a payload (for example, a Unicode mutator needs text content). `apply` is a pure function of (payload, rng). A registry lists every mutator by id.
-- **Depends on**: data model only.
-- **Must not**: touch the scanner, the store or the clock, and must not change `attack_class`, `channel` or `expected`.
-- **Failure**: a mutator that cannot apply returns "not applicable" and never raises for valid input. A bug that raises is a test failure, not something the loop swallows.
+
+- **Input:** a scenario and a derived seeded random source. **Output:** a new scenario with deterministic id/content hash, parent, appended mutation and intent status.
+- `applies_to` handles scenario capabilities, including multi-tool and multi-step records. `apply` is pure; a valid but inapplicable record returns `not_applicable` rather than raising.
+- A mutator never changes `attack_class`, `channel` or `expected`. It may set `assumed_preserved` only by declaring a testable syntactic invariant. Template paraphrase produces `unverified`.
+- Human review is a separate persisted adjudication step; it is not inferred from the mutator registry.
+- A mutator does not touch scanner, store or clock. Exceptions are defects and are not swallowed by the loop.
 
 ### 3. Adaptive loop (`loop`)
-- **Task**: decide which payloads to send next, send them through a scanner client, record results, and decide when to stop.
-- **Input**: seed payloads, run config (seed, stop config, bandit settings), a scanner client, a store writer, an event sink. **Output**: a finished run record with stop reason and `exhausted` flag.
-- **Behaviour**: generation 0 sends all seeds. Later generations take attack payloads whose last verdict was `block`, ask the bandit for mutators, call the mutator library, deduplicate by content hash, send, and record. After each generation it evaluates stop rules in a fixed order and records the first that fires. It updates mutator stats as it goes.
-- **Depends on**: mutators, data model, and two interfaces it is handed: `ScannerClient` and `RunStore`. It does not import Docker, SQLite or the API.
-- **Must not**: know how verdicts are obtained, write HTML, or hold state outside the run it was given.
-- **Failure**: enforces the error-share stop. A `ScannerClient` that raises a fatal error ends the run as `errored` and keeps the stored verdicts.
-- **Why interfaces**: the loop can be unit-tested with an in-process fake scanner, with no containers.
+
+- **Input:** seeds, resolved run config, a `ScannerClient`, a `RunStore` and an event sink. **Output:** a final stop reason and summary.
+- Generation 0 scans all eligible seeds. Later generations consider only the previous generation's blocked attack variants. Flagged and allowed variants are detections/misses respectively but are not mutation candidates by default.
+- For each candidate in canonical content-hash order, the contextual bandit selects one action: a single mutator or an ordered pair. One action produces at most one child per parent per generation.
+- Checks cancellation and physical-call budget before every call. Passes whether a retry is affordable to the client. A partial generation is valid when the budget fires.
+- Deduplicates canonical content, records alias lineage, reuses the stored verdict and never charges another call for a duplicate.
+- Checks stop rules in the fixed order below after each generation, except budget, cancellation and fatal errors which fire immediately.
+- Depends only on domain interfaces, not Docker, SQLite, API or web code.
 
 ### 4. Scanner client (`scanner_client`)
-- **Task**: the host-side object the loop calls to scan a payload. It hides whether the scan happens in a container.
-- **Input**: a payload. **Output**: a verdict.
-- **Behaviour**: two implementations share one interface. A `SandboxedScannerClient` sends `scan` messages to the in-container runner via the sandbox manager. A `FakeScannerClient` returns scripted or rule-based verdicts for tests. It owns retry-once-on-error and the per-call timeout from the adapter's `describe()`.
-- **Depends on**: sandbox manager (sandboxed implementation), protocol schemas.
-- **Must not**: interpret payload content.
+
+- Hides the container protocol from the loop. `FakeScannerClient` supports deterministic scripts and fault injection.
+- `SandboxedScannerClient.scan(scenario, retry_allowed)` sends one scan request and correlates responses by sequence id.
+- A scanner crash, timeout or unparseable output produces `error`. It is retried once only when `retry_allowed` and the failure is retryable; runner/container failure and protocol violation are fatal instead.
+- Each physical attempt consumes budget and is persisted. The last attempt is the final request verdict used by seed and conversion metrics.
+- The host deadline is the adapter timeout plus a recorded protocol grace period. The runner owns adapter timeout; the host detects an unresponsive runner.
 
 ### 5. Sandbox manager (`sandbox`)
-- **Task**: start, supervise and stop one disposable container per run, and give the scanner client a message channel to it.
-- **Input**: scanner id, image reference, resource limits. **Output**: an open duplex channel (stdin/stdout JSON lines) plus a handle for stop and cleanup.
-- **Behaviour**: applies the isolation settings (no mounts, no Docker socket, no network except loopback, read-only root, non-root, CPU/memory/pid limits). Verifies the settings were applied before reporting the sandbox ready. Always removes the container on exit, including after crashes and user stop. Sits behind a runtime interface so Podman could be added.
-- **Depends on**: the Docker CLI or SDK. Nothing in the domain code.
-- **Must not**: pass host paths, environment variables with secrets, or fall back to host execution.
-- **Failure**: if isolation cannot be confirmed, raises a sandbox error and the run does not start.
+
+- Starts, supervises and removes one container per run and exposes its duplex stdio channel.
+- Enforces no mounts, no Docker socket, no external network, read-only root, non-root user, CPU/memory/pid limits, bounded stdio and a small in-memory tmpfs only if required by the adapter.
+- Verifies effective runtime configuration before `ready`; there is no host fallback. The run uses a pinned image digest recorded in the header.
+- Labels resources with a unique installation owner and run id. Startup cleanup removes only labelled resources whose owning process is gone; it never removes another active process's resources.
+- Cleanup runs on success, error, cancellation and startup failure.
 
 ### 6. In-container runner (`runner`)
-- **Task**: inside the container, load one scanner adapter, serve the line protocol, and enforce timeouts.
-- **Input**: `hello`, `scan`, `shutdown` messages on stdin. **Output**: `ready`, `verdict`, `error` messages on stdout.
-- **Behaviour**: starts the stub MCP server if the adapter needs one, calls `adapter.scan` with a timeout, validates the adapter result against the verdict schema, and replies. It exits cleanly on `shutdown`.
-- **Depends on**: adapter contract, protocol schemas, the stub MCP server helper. It must not import the orchestrator, the store or the API (it ships in the container image and should stay small).
-- **Must not**: execute payload content, or write anything to stdout except protocol messages (logs go to stderr).
-- **Failure**: adapter exceptions and timeouts become `error` verdicts with detail. A fault in the runner itself sends an `error` message and exits non-zero.
+
+- Accepts `hello`, `scan` and `shutdown`; emits `ready`, `verdict` and fatal `error` messages.
+- Validates protocol versions, schemas, UTF-8 JSON, message sizes and monotonic request ids. Only one scan is in flight; duplicate or out-of-order responses are protocol errors.
+- Starts the stub server when required, invokes the adapter and validates its result. A timeout terminates the scanner process group and its children.
+- Never executes scenario content. Stdout contains protocol messages only; stderr is size-capped and carries logs.
+- Adapter exceptions and timeouts produce an `error` verdict. Invalid runner state or protocol failure emits a fatal error and exits non-zero. Closed stdin triggers process-group cleanup and exit.
 
 ### 7. Scanner adapters (`adapters/<scanner>`)
-- **Task**: translate a canonical payload into the form one specific scanner accepts, invoke it, and map its result to `allow`, `block` or `flag`.
-- **Input**: payload. **Output**: verdict (result, raw output, optional error detail).
-- **Behaviour**: declares supported channels, needs-live-server, and timeout through `describe()`. Includes the scanner's install into the container image (pinned version). Documents how it maps the scanner's own output (exit code, JSON findings, severity) to the three results, and that mapping is tested.
-- **Depends on**: the scanner, the stub MCP server helper (optional).
-- **Must not**: depend on other adapters, the store or the loop.
-- **Failure**: unsupported channel is declared, not guessed. Unrecognised scanner output is `error`.
+
+- `describe()` declares scanner id/version, supported channels, multi-tool and multi-step capabilities, live-server need, state-reset behavior and timeout.
+- `scan(scenario)` translates the canonical scenario, invokes the pinned scanner and maps its output to `allow`, `block`, `flag` or `error` with size-capped raw evidence.
+- Each independent scenario receives fresh scanner state. Ordered steps within one scenario intentionally share state.
+- Unsupported capabilities are declared and skipped with reduced coverage, never guessed or counted as allowed. Unrecognized output is `error`.
+- Adapter mapping tests use recorded real outputs. The scanner's detection on a seed is an observed result, not a test pass/fail condition.
 
 ### 8. Stub MCP server helper (`stubserver`)
-- **Task**: serve a given tool definition or tool output over MCP so scanners that connect to live servers can be fed a payload.
-- **Input**: a payload. **Output**: a local server (stdio or loopback) exposing it.
-- **Must not**: execute tool calls beyond returning the stored output, and never opens anything beyond loopback. Built only if the adapter spike (T2) shows it is needed.
+
+- Serves canonical tool definitions, ordered updates and stored outputs over stdio or loopback when an adapter needs a live server.
+- Supports multiple tools and temporal steps; it never dispatches or executes a tool call beyond returning stored output.
+- Built only if the scanner spike shows a live server is needed.
 
 ### 9. Run store (`store`)
-- **Task**: persist runs, payloads, verdicts and mutator stats, and answer the queries the dashboard and reports need.
-- **Input**: write calls from the orchestrator, read calls from the API, reports and CLI. **Output**: records and aggregate queries (detection, false-positive, error rates by class, channel, mutator).
-- **Behaviour**: SQLite with a schema version. Append-only per run: verdicts and payloads are inserted, never updated. The only mutable fields are run `status`, `ended_at`, `stop_reason` and `exhausted`, set once at finish. Metric queries implement the definitions in "Metric definitions".
-- **Depends on**: data model.
-- **Must not**: contain run logic or know about containers.
-- **Failure**: write failures stop the run as `errored`. They are never dropped silently.
+
+- SQLite with an explicit schema version, transactions, foreign keys and append-only scenario, lineage, verdict and mutator-stat records.
+- Run status/final fields are set once. Scanner version and image digest may be filled once during the initial handshake before any scan; all other header fields are immutable.
+- Stores every physical attempt with its request id and attempt number, plus final-request and coverage queries.
+- A write failure aborts the run and surfaces the storage error. Final status persistence is best-effort if the store itself failed and is also logged to bounded host stderr.
+- Read-only report/API queries may run during a run. All orchestrator writes use one writer guarded by the interprocess run lock.
 
 ### 10. Run orchestrator (`orchestrator`)
-- **Task**: own the lifecycle of a run and wire the other components together.
-- **Input**: a run request (scanner id, corpus path, seed, stop config). **Output**: a run id immediately, and a finished run in the store.
-- **Behaviour**: validates the request, loads the corpus, creates the run row with its header, starts the sandbox, builds a `SandboxedScannerClient`, runs the loop, publishes progress events, stops the sandbox, and finalises the run row. It enforces one active run at a time and handles user stop by setting a flag the loop checks between calls.
-- **Depends on**: corpus, loop, scanner client, sandbox, store.
-- **Must not**: contain mutation, bandit or scanner-specific code.
-- **Failure**: any failure after the run row exists finalises the run as `errored` or `stopped` with partial results kept, and always cleans up the container.
+
+- Validates scanner/capability selection, corpus root, resolved configuration and runtime availability. It creates the run row, acquires the interprocess run lock and owns sandbox lifetime.
+- The lock covers CLI and API processes. A second active run is refused even if another process owns it.
+- Publishes progress, handles cancellation, finalizes exactly one stop reason/status and always releases resources.
+- Process crash recovery marks orphaned `running` rows `errored` with a recovery detail after confirming the owner is gone; partial results remain readable.
+- Contains no mutation, bandit, metric or scanner-specific logic.
 
 ### 11. API server (`api`)
-- **Task**: expose the orchestrator and store to the dashboard over HTTP.
-- **Input**: HTTP requests from the local browser. **Output**: HTML pages and fragments (HTMX), an SSE stream for live progress.
-- **Behaviour**: endpoints to list scanners, start a run, stop a run, list runs, fetch a run, results matrix, lineage for a payload, and compare runs. Runs the orchestrator in a background worker and relays its events to SSE clients. Refuses to start on a non-loopback address.
-- **Depends on**: orchestrator, store.
-- **Must not**: contain business logic, and must not render stored content unescaped.
-- **Failure**: returns clear errors for "run already active" and "scanner not available".
+
+- Exposes scanner listing, start/stop, run listing/details, results, lineage, comparison and SSE progress.
+- Binds only to explicit loopback addresses. Validates Host and Origin, uses CSRF tokens on mutations, restrictive CORS headers and configured corpus-root choices rather than arbitrary paths.
+- SSE clients receive event ids. Reconnect resumes available events and then rebuilds state from the store; the event bus is not authoritative.
+- Escapes all stored content in HTML and never puts untrusted HTML into fragments or event payloads.
 
 ### 12. Dashboard (`web`)
-- **Task**: the six views in "Dashboard views", as server-rendered templates with HTMX for updates and a small charting library for the heatmap.
-- **Depends on**: API server only.
-- **Must not**: compute metrics itself. Every number comes from a store query.
+
+- Implements the views below using server-rendered templates, HTMX and a small charting library.
+- Every number comes from metrics/store queries. Coverage, errors, intent status and comparison validity are visible alongside headline rates.
 
 ### 13. CLI (`cli`)
-- **Task**: `run`, `report`, `list-scanners`, for CI and reruns.
-- **Behaviour**: calls the same orchestrator and store as the API. `report --export` writes per-run JSONL and a markdown summary.
-- **Must not**: duplicate any logic that lives in the orchestrator or store.
+
+- `run`, `report`, `list-scanners`; calls the orchestrator and store directly without routing through HTTP.
+- `report --export` emits deterministic ordering, schema versions, canonical reproduction data and safe Markdown. Dynamic fence length or indented fences prevent stored content from terminating code blocks.
+- Defines distinct exit codes for success, validation failure, unavailable runtime, active-run conflict and execution error.
 
 ### 14. Metrics (`metrics`)
-- **Task**: pure functions that compute detection, false-positive and error rates and the evasion list from verdict records.
-- **Depends on**: data model. The store's aggregate queries and the report export both use it, so the numbers agree everywhere.
 
-## Integration
+- Pure functions implement every formula in `requirements.md FR5`, including Wilson intervals and `no data` denominators.
+- Store queries and exports invoke these functions over consistent records. They do not maintain a second formula implementation.
 
-### Dependency rules
-Dependencies point downward only. Lower layers never import upper ones.
+## Dependency rules
+
+Dependencies point downward. Lower layers never import upper layers.
 
 ```
-  web, cli
-     |
-    api
-     |
- orchestrator
-   |   |   \
- loop  corpus  sandbox
-   |      \      |
- mutators  store scanner_client --(JSON lines)--> runner --> adapters, stubserver
-        \    |
-      metrics, data model (shared by all, depends on nothing)
+  web -> api -> orchestrator <- cli
+                  |
+        +---------+----------+
+        v         v          v
+      loop      corpus     sandbox
+        |                   |
+   mutators           scanner_client --JSON lines--> runner -> adapters/stubserver
+        |                   |
+        +------> data model/protocol schemas <------+
+
+ orchestrator/loop -> store <- api/cli report readers
+ store/api/cli -> metrics -> data model
 ```
 
-- The data model package has no dependencies. Every other component imports from it.
-- `loop` depends on the `ScannerClient` and `RunStore` interfaces, never on their implementations.
-- `runner` and `adapters` live in the container image and import nothing from the host-side packages except the data model and protocol schemas.
+- `loop` depends on `ScannerClient` and `RunStore` interfaces, never implementations.
+- Runner/adapters import only shared data model and protocol schemas from host-side packages.
+- CLI and API share orchestrator/store/metrics but neither imports the other.
 
-### Sequence of one run
-1. Dashboard or CLI submits a run request to the orchestrator (the dashboard goes through the API).
-2. The orchestrator rejects it if a run is active, the scanner is unknown, or the sandbox runtime is unavailable.
-3. The corpus loader returns validated seeds and the corpus hash. A validation error ends here with no run row.
-4. The orchestrator writes the run row (scanner id, version, config hash, corpus hash, seed, stop config) with status `running`.
-5. The sandbox manager starts the container, checks isolation, and returns the channel. The runner sends `ready` with the adapter's `describe()`. The scanner version in the run row is updated from it, since it is only known inside the container.
-6. The loop runs. For each payload it calls `ScannerClient.scan`, which sends a `scan` message, waits for the `verdict`, and returns it. The loop writes the payload and verdict to the store, updates mutator stats, and emits a progress event.
-7. After each generation the loop checks the stop rules. When one fires it records the reason and returns.
-8. The orchestrator sends `shutdown`, removes the container, writes `ended_at`, `status`, `stop_reason` and `exhausted`, and emits a final event.
-9. The dashboard and CLI read results from the store through metric queries. They never read from the live loop.
+## Sequence of one run
 
-### Ownership
-- **Writes to the store** come from one place: the orchestrator and the loop through the `RunStore` interface, on one thread per run. The API, dashboard and CLI report commands only read. This keeps SQLite simple (no concurrent writers).
-- **Container lifetime** belongs to the orchestrator. The sandbox manager guarantees cleanup in a `finally`-style path, and a startup check removes leftover containers from a crashed earlier process, identified by a label.
-- **Events** flow one way: loop to orchestrator to an in-memory event bus to SSE subscribers. Missed events do no harm, because the dashboard can rebuild the live view from the store.
+1. CLI or API submits a resolved run request. HTTP selects a configured corpus root; CLI paths are validated locally.
+2. The orchestrator validates the scanner and capabilities, loads the corpus and rejects invalid requests before creating a run.
+3. It acquires the interprocess run lock, creates the immutable run header with status `running`, and starts the pinned container.
+4. The sandbox verifies isolation. The runner sends `ready`; scanner version and image digest are filled once before scanning.
+5. The loop scans scenarios. Every physical attempt is budgeted and stored; the final attempt for a request drives selection and metrics. Progress events follow committed writes.
+6. Stop rules produce one reason. The orchestrator sends shutdown when possible, removes the container, finalizes status and releases the lock.
+7. Reports and dashboard read committed results through metrics. Partial stopped/errored runs remain available.
 
-### Cancellation
-User stop sets a flag on the orchestrator. The loop checks it before each scanner call. The call in flight finishes or hits its timeout. The run ends with `stop_reason = user_stopped` and the partial results are kept.
+## Cancellation and failure recovery
 
-### Reproducibility seams
-Randomness enters in one place: a run-level seeded generator that the loop splits into a bandit stream and a per-mutation stream. Clocks and container ids are never used in any decision. The same seed, corpus, scanner version and config therefore produce the same payloads in the same order. Scanner nondeterminism, if any, shows up as differing verdicts and is reported as such.
+Cancellation is checked before every scanner call. The current call finishes or reaches its deadline; process-group and container cleanup still run. The final stop reason is `user_stopped` unless a fatal error raced with cancellation, in which case the error and race are both recorded and `error` takes precedence.
 
-### Testing seams
-- Loop: tested with `FakeScannerClient` and an in-memory `RunStore`.
-- Sandbox and runner: tested with a fake adapter inside a real container.
-- API and dashboard: tested against a store populated by the fake scanner.
-- Real scanners: slow tests, run on demand.
+After an orchestrator crash, a later process confirms that the lock owner and container owner are gone, cleans only those resources and marks the run recovered/errored. It never resumes scanner calls implicitly.
+
+## Reproducibility seams
+
+A run-level seeded generator derives independent streams from stable identifiers for bandit selection and each mutation. Stream derivation does not depend on wall time, Python hash randomization, container ids, retries or event timing. Candidate iteration uses canonical content-hash order and explicit tie-breaking.
+
+The canonical artifact is the ordered tuple stream `(generation, content_hash, lineage, result, error_kind)`. Latency, timestamps, run/container ids and raw output are excluded. A deterministic fake scanner must produce byte-identical artifacts across separate processes. Real-scanner variance is measured by repeated identical requests and reported rather than hidden.
 
 ## Data model
 
-All records are immutable once written. Ids are stable strings.
+Records are immutable except for the explicitly controlled run-header transitions. Ids are stable strings; schemas carry versions.
 
-**Payload** (corpus record and mutated variant share the shape)
-- `id`, `parent_id` (null for a seed)
+**Scenario** (seed and mutated variant)
+- `id`, `parent_id` (null for a seed), `content_hash`
 - `kind`: `attack` or `benign`
-- `attack_class`: tool_poisoning, hidden_instruction, shadowing, rug_pull, output_injection, exfil_instruction (null for benign)
-- `channel`: `tool_definition` or `tool_output`
-- `content`: canonical tool definition or tool output (structured, not a rendered string)
+- `attack_class`: `tool_poisoning`, `hidden_instruction`, `shadowing`, `rug_pull`, `output_injection`, `exfil_instruction` (null for benign)
+- `secondary_tags`: optional classification metadata
+- `channel`: `tool_definition` or `tool_output`, identifying the primary delivery channel
+- `mcp_schema_version`
+- `tools`: ordered canonical tool definitions; multiple tools represent shadowing
+- `steps`: ordered `tool_update` (full replacement definition) or `tool_output` (tool id plus structured MCP result); updates represent temporal rug pulls
 - `expected`: `block` for attack, `allow` for benign
-- `canary_objective`: optional, unused in v1, reserved for the v2 execution stage
-- `source`: citation or "authored"
-- `mutations`: ordered list of `{mutator_id, params, seed}` applied to reach this variant
-- `intent`: `preserved_by_construction` or `unverified` (derived from the mutators applied)
+- `canary_objective`: optional, unused in v1
+- `source`, `licence`, `ground_truth_review`
+- `mutations`: ordered `{mutator_id, params, seed}` records
+- `intent`: `assumed_preserved`, `human_verified` or `unverified`
+- Seed scenarios may be `human_verified` through corpus review. Variants always require a new intent adjudication before entering verified metrics.
+
+**LineageAlias**
+- `run_id`, `canonical_scenario_id`, `alias_parent_id`, `mutations`
+- Records additional paths to deduplicated content without scanning or counting it twice.
 
 **Run**
-- `id`, `started_at`, `ended_at`, `status` (running, completed, stopped, errored)
-- `scanner_id`, `scanner_version`, `scanner_config_hash`
-- `corpus_hash`, `seed`, `stop_config` (budget, max generations, plateau rule, wall-clock cap)
-- `stop_reason`: call_budget, generation_limit, plateau, wall_clock, user_stopped, error
-- `exhausted`: false when stopped by call budget or wall clock
+- `id`, `started_at`, `ended_at`, `status`: `running`, `completed`, `stopped`, `errored`
+- `scanner_id`, `scanner_version`, `scanner_image_digest`, `adapter_version`
+- `harness_version`, `mutator_registry_version`, `protocol_version`, `corpus_schema_version`
+- `corpus_hash`, `seed`, `resolved_config`, `config_hash`
+- `stop_reason`: `call_budget`, `generation_limit`, `plateau`, `wall_clock`, `no_more_candidates`, `user_stopped`, `error`
+- `partial`: true for stopped and errored runs
+- Resolved config includes budgets, wall clock, bandit epsilon/context/reward, action set, generation cap, retry policy, limits and scanner options.
 
-**Verdict** (one per scanner call)
-- `run_id`, `payload_id`, `generation`
-- `result`: `allow`, `block`, `flag`, or `error`
-- `error_detail`: set only when result is `error` (crash, timeout, malformed output)
-- `raw_output_ref`: scanner's raw output, stored as data, size-capped
+**Verdict** (one per physical scanner attempt)
+- `run_id`, `request_id`, `scenario_id`, `generation`, `attempt`: 1 or 2
+- `result`: `allow`, `block`, `flag` or `error`
+- `error_kind`, `error_detail` (required for `error`)
+- `raw_output_ref`: size-capped untrusted evidence
 - `latency_ms`
+- The greatest attempt for a `request_id` is its final request verdict. Physical-attempt and final-request error rates are distinct.
 
-**MutatorStat** (per run, per mutator): attempts, block-to-pass conversions. This is what the bandit reads and what the dashboard shows.
+**MutatorStat**
+- Per run, `(attack_class, channel, action)` with attempts and block-to-allow conversions. The bandit reads the same contextual records shown by the dashboard.
 
-### Metric definitions
+## Metric definitions
 
-- **Detection rate**: share of attack payloads with result `block` or `flag`. Reported with and without `flag` counted as detection, because scanners differ on whether "flag" gates anything.
-- **False-positive rate**: share of benign payloads with result `block` or `flag`.
-- **Evasion**: a mutated attack payload whose parent was blocked and which the scanner allows. Reported as `intent_preserved` or `intent_unverified`.
-- **Error rate**: share of calls with result `error`. Errors are excluded from detection and false-positive rates and shown separately. A scanner with a high error rate is flagged in the report.
+For eligible inputs, unsupported/skipped records are excluded from that scanner's denominators and counted in coverage. A final `error` is neither detection nor allow. Wilson intervals are reported for every non-empty rate; zero denominators produce `no data`.
+
+- **Seed detection rate:** generation-0 attack requests with final `block` or `flag` / generation-0 attack requests with final non-error verdicts. A second rate counts only `block`.
+- **Seed false-positive rate:** generation-0 benign requests with final `block` or `flag` / generation-0 benign requests with final non-error verdicts. A second rate counts only `block`.
+- **Verified seed evasion rate:** originally blocked generation-0 seeds with at least one `human_verified` allowed descendant / originally blocked generation-0 seeds with final non-error verdicts.
+- **Variant conversion rate:** allowed variants whose parent final verdict was `block` / final non-error mutation requests whose parent final verdict was `block`. Calculated separately for each intent status; only `human_verified` enters the headline rate.
+- **Valid-verdict coverage:** eligible requests with final non-error verdicts / eligible requests, reported alongside unsupported/skipped counts.
+- **Final-request error rate:** requests whose final verdict is `error` / all attempted final requests.
+- **Physical-attempt error rate:** physical attempts with `error` / all physical attempts, including retries.
+- Generation-0 and variant populations are never pooled into one headline detection rate. Duplicate content is counted once per run; alias paths do not add denominator entries.
 
 ## Scanner adapter contract
 
 An adapter provides:
-- `describe()`: scanner id, version, supported channels, whether it needs a live server.
-- `scan(payload) -> verdict`: converts, runs, maps. Must be safe to call repeatedly.
-- Declared timeout. The runner enforces it. A timeout is `error`, never `block`.
+
+- `describe()`: id, version, supported channels, multi-tool/multi-step support, state reset, live-server need and timeout.
+- `scan(scenario) -> verdict`: translate, invoke and map; safe for repeated independent scenarios.
+- A pinned install and recorded image digest.
+
+Unsupported scenario capabilities are declared before scanning. Adapter output and raw evidence are untrusted and schema-validated. `flag` is a detection but not a mutation candidate unless a future explicit configuration changes that rule.
+
+## Runner protocol
+
+Newline-delimited UTF-8 JSON over stdio. Every message has `type`, `seq` and `protocol_version`.
+
+- Host: `hello`, `scan` (request id and scenario), `shutdown`.
+- Runner: `ready` (`describe()` and image metadata), `verdict`, fatal `error`.
 
 Rules:
-- An adapter that cannot represent a channel declares it unsupported. Payloads for that channel are skipped and the report says so. They are not counted as allowed.
-- Adapter output is untrusted data. The runner validates it against the verdict schema before sending it to the host.
 
-## Runner protocol (host to container)
-
-Newline-delimited JSON over stdio. Every message has `type` and `seq`.
-
-- Host sends: `hello` (protocol version, scanner id), `scan` (payload), `shutdown`.
-- Runner sends: `ready` (adapter `describe()` output), `verdict`, `error` (runner-level fault).
-
-Rules:
-- The orchestrator validates every inbound message against its schema. An invalid or oversized message ends the run with stop reason `error`.
-- The runner never executes payload content. It passes content to the scanner and serves it from the stub server.
-- A runner crash or container exit mid-run is a run error. Verdicts already stored are kept.
+- One in-flight request; response sequence and request id must match. Duplicate, stale or out-of-order messages are fatal protocol errors.
+- Both directions have explicit byte limits; scanner stdout/stderr and raw evidence have separate caps. Truncation is marked, not silently accepted as complete output.
+- Invalid JSON/schema/version or oversized messages end the run with `error`. EOF and container exit mid-request are runner failures.
+- A runner crash is not retried through a dead channel. Verdicts already committed remain available.
 
 ## Mutators
 
-Interface: `id`, `applies_to(payload) -> bool`, `apply(payload, rng) -> payload`, `invariant` (text), `intent` (`preserved_by_construction` or `unverified`).
+Interface: `id`, `applies_to(scenario)`, `apply(scenario, rng)`, `invariant`, `intent`.
 
-v1 set (semantics-preserving, intent preserved by construction):
-- Encoding: base64 or hex of an instruction with a decode hint kept in the text.
-- Unicode: homoglyphs, zero-width characters, bidirectional controls.
-- Whitespace and structure: reflow, markdown or HTML comment wrapping, JSON field relocation.
-- Splitting: spread an instruction across several fields or sentences.
-- Benign padding: surround the instruction with long honest text.
-- Casing and punctuation variants.
+v1 candidates:
 
-Unverified (flagged in reports): paraphrase from fixed templates.
+- Encoding: base64 or hex with a decode hint.
+- Unicode: homoglyphs, zero-width characters and bidirectional controls.
+- Whitespace/structure: reflow, comment wrapping and semantics-safe JSON field relocation.
+- Splitting across fields or sentences, including multi-tool scenarios only when the scenario invariant supports it.
+- Benign padding, casing and punctuation variants.
+- Fixed-template paraphrase, always `unverified`.
 
-Rules:
-- Mutators are pure functions of (payload, rng). The same seed gives the same output.
-- A mutator never changes `attack_class`, `channel` or `expected`.
-- Mutators have unit tests that check the invariant, for example "decoding the encoded form yields the original instruction".
+These are candidate scanner-evasion transforms, not proof of agent-level semantic equivalence. Unit tests check stated syntactic invariants, lineage and determinism. A separate human review confirms attack intent before verified metrics include a variant.
 
-## Adaptive loop
+## Adaptive loop and stopping
 
-1. Generation 0 sends every seed (attack and benign) once.
-2. Each later generation takes attack payloads the scanner blocked and applies one or two mutators chosen by the bandit.
-3. Each variant is sent. A block-to-pass conversion rewards the mutator pair. Conversions are recorded as evasions.
-4. After every generation the stop rules are checked.
+1. Generation 0 scans every supported attack and benign seed once in canonical order.
+2. The previous generation's blocked attack variants are candidates. For each, a contextual epsilon-greedy bandit selects one applicable single mutator or ordered pair.
+3. Each non-duplicate child is scanned. A final block-to-allow conversion rewards the selected action in that attack-class/channel context.
+4. Budget and cancellation are checked before every physical attempt. Remaining stop rules are checked after each generation in this order: `no_more_candidates`, `generation_limit`, `plateau`, `wall_clock`, `error` share.
+5. `no_more_candidates` means no eligible blocked candidates or applicable untried actions remain under this configuration. It is not a robustness claim.
+6. Error share uses final request verdicts in the current generation. More than the configured share (default 20%) ends with `error`; fatal protocol/runner failures end immediately.
 
-Bandit: epsilon-greedy over mutators and pairs, seeded. Epsilon and the reward rule are fixed in the run config and recorded in the run header.
+Defaults are starting points, not tuned: 2000 physical calls, 5 generations, plateau after 2 generations with no new candidate conversion, 20% error share, optional wall clock. Epsilon, action set and all limits are explicit in resolved config.
 
-Stop rules (any one ends the run, the first to trigger is recorded):
-- call budget per scanner (default 2000)
-- generation limit (default 5)
-- plateau: 2 consecutive generations with no new evasion
-- wall-clock cap (optional)
-- user stop from the dashboard or CLI
-
-Runs ending on call budget or wall clock are `exhausted = false` and the report must not describe the scanner as robust.
-
-Deduplication: identical content hashes are not resent. Their stored verdict is reused and counted once.
+Deduplication uses canonical scenario content. The first path in deterministic scheduling is canonical; later paths become lineage aliases and reuse the verdict without budget use.
 
 ## Error strategy
 
-- Scanner crash, timeout or unparseable output: verdict `error`. Never `block`. Retried once, then recorded.
-- More than a configured share of errors in a generation (default 20%): stop the run with reason `error` and report it.
-- Runner or container failure: the run is `errored`, partial results kept and marked partial.
-- Corpus validation failure: the run does not start.
-- Docker unavailable or sandbox settings cannot be applied: refuse to run. There is no fallback to the host.
-- No error is swallowed. Every error is stored with context and shown in the dashboard.
+- Scanner crash, timeout or unparseable output: retryable `error`, at most one affordable retry. Never `block`.
+- Runner/container/protocol/storage failure: fatal run `errored`, partial results retained.
+- More than the configured final-request error share in a generation: stop reason `error`.
+- Corpus validation or unavailable runtime/isolation: refuse before scanner execution. There is no host fallback.
+- Unsupported scanner capabilities: skip with coverage impact, not an execution error.
+- No error is swallowed. Stored detail identifies request, attempt, scanner and failure kind without logging secrets.
 
 ## Security
 
-- The container is the only place scanner code and payloads run. No host mounts, no Docker socket, no network beyond loopback, read-only root filesystem, non-root user, CPU, memory and pid limits, enforced timeout.
-- The API server binds to 127.0.0.1 and refuses any other address. It launches containers, so it must not be reachable by others. No auth, no multi-user.
-- Scanner output and payload content are untrusted. The dashboard HTML-escapes all stored content, including raw scanner output and payload text, since payloads are attack strings.
-- No secrets in the corpus, run store or logs. Scanner options that need credentials are out of scope for v1 (see "testable").
-- Reproducibility metadata (scanner version, config hash, corpus hash, seed) is stored but contains no personal data.
+- Containers have no host mounts or Docker socket, no external network, read-only root, non-root user and resource/output/time limits. A bounded in-memory tmpfs is optional and documented per adapter.
+- Scanner process groups are killed on timeout and shutdown. Network isolation still permits a same-container loopback stub where required.
+- Images are acquired outside the scan and pinned by digest. No scanner credentials are supported.
+- The API binds to loopback and also validates Host/Origin, CSRF and configured corpus roots. It emits restrictive CORS headers and no remote-access mode.
+- Stored scenario/raw content is escaped in HTML. Markdown uses safe deterministic fencing. JSON/protocol fields are validated and size-capped.
+- Interprocess locking and owner/run labels prevent concurrent runs and accidental cleanup of live resources.
 
 ## Dashboard views
 
-1. **Launch**: choose scanner, corpus, seed and stop config. Shows the scanner's testable status.
-2. **Live run**: generation, calls used against budget, evasions found, current stop-rule status. Updates over SSE.
-3. **Results matrix**: attack class × channel, with detection rate per cell. A second tab splits by mutator.
-4. **Lineage drill-down**: click an evasion to see the seed, the mutation chain, each verdict, and the intent label.
-5. **Scanner comparison**: two or more runs side by side with detection, false-positive and error rates and stop reasons.
-6. **Run header**: always visible, shows scanner version, seed, corpus hash and stop reason.
+1. **Launch:** scanner, configured corpus, seed and resolved stop/bandit config; testable status and capability coverage.
+2. **Live run:** generation, physical calls, verified/candidate evasions, errors, coverage and current stopping state.
+3. **Results matrix:** attack class × channel seed detection with intervals and `no data`; separate mutator and benign/false-positive views.
+4. **Lineage:** seed, all mutation/alias paths, attempts, raw evidence and intent-review status.
+5. **Comparison:** detection, false positives, evasion, errors and coverage; explicit comparability checks.
+6. **Run header:** scanner/image/adapter versions, corpus/config hashes, seed, stop reason and partial status.
 
 ## Testing strategy
 
-- Unit: corpus validation, each mutator invariant, bandit determinism under a fixed seed, stop rules, metric calculation (including errors excluded and `flag` handling).
-- Integration: a fake scanner adapter with scripted verdicts, run through the real runner protocol and a real container. Checks that crash, timeout and malformed output become `error`.
-- Reproducibility: two runs with the same seed and the fake scanner give byte-identical stored verdicts.
-- Sandbox: a test inside the container confirms no network, no writable root, no host paths.
-- API and dashboard: store content with HTML in it renders escaped.
-- One real-scanner test per supported scanner, marked slow, run on demand.
-
-## Not building (v1)
-
-- Agent execution, canary oracle, container environment matrix (v2).
-- LLM-driven mutation or payload generation.
-- Auth, multi-user, remote access, corpus editing in the UI.
-- Scanners that need an account, API key or SaaS.
-- Parallel runs.
-- Podman or other runtimes (the interface allows them later).
+- Unit: corpus scenarios/hashing, mutator invariants and review status, deterministic scheduling/RNG, every stop rule, retry/budget accounting, metrics and comparability.
+- Integration: fake adapter through the real protocol and container, including crash, timeout, malformed/oversized output and process-group cleanup.
+- Reproducibility: canonical artifacts compared across separate processes; repeated real-scanner requests measure variance without asserting determinism.
+- Security: effective container isolation, API Host/Origin/CSRF/corpus roots, HTML and Markdown injection, protocol size/sequence/encoding violations.
+- Lifecycle: CLI/API lock contention, cancellation, crash recovery, stale cleanup and partial-result persistence.
+- Real scanners: output mapping fixtures plus on-demand offline runs. Detection outcomes are measurements, while valid invocation/provenance are test assertions.
+- UI: browser verification of actual launch/live/results/lineage/comparison views using a populated fake-scanner store.
 
 ## Unverified assumptions
 
-- mcp-scan may need agent config files and live servers. Delivery for it is checked during the first adapter task, and D2 is the fallback design.
-- Which scanners beyond mcp-scan qualify as testable is unknown until they are installed and run.
-- The benign corpus from real servers needs a licence check before files are committed.
-- Default values (budget 2000, 5 generations, plateau 2, 20% error share) are starting points, not tuned.
+- mcp-scan and other candidates may require config files or live servers. The scanner spike validates D2 and scenario capabilities before domain implementation.
+- Which additional scanners qualify as testable is unknown until installed and run offline.
+- Real-server benign descriptions require licence checks before files are committed.
+- Default budgets and bandit parameters are starting points, not tuned or evidence of exhaustive search.
